@@ -11,6 +11,8 @@ from app.adapters.tools import (  # noqa: F401
     write,
     edit,
     session_send,
+    session_get,
+    session_last_messages,
     task_create,
     task_list,
     task_get,
