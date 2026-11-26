@@ -1,3 +1,8 @@
+# 2026-11-26
+
+- **模型客户端改为进程内共享**：此前每个会话各自 new 一个 `AsyncOpenAI`，且 `stop()` 只把引用置空、从不关闭，于是每个会话常驻一个 httpx 连接池。会话数涨到约 4900 时进程挂着约 4900 条空闲连接（其中 1400 余条停在 CLOSE_WAIT，httpx 只有复用连接时才会发现对端的 FIN），最终耗尽本机套接字缓冲区，新建连接报 WinError 10055。现改为 `backend/app/adapters/openai_client.py`：按 `(base_url, api_key)` 进程内缓存，每个端点一份连接池，空闲时最多保留 100 条；会话的 `stop()` 只释放引用，应用关闭时统一 `close_shared_clients()`。`web_fetch` 的摘要请求改为复用同一个客户端（该工具此前每次调用都新建、丢弃一个）。并发请求互不影响，因为客户端不持有请求状态，连接由池按请求分发。测试：`backend/scripts/test_shared_openai_client.py`。
+- **fork-dispatch 分支合并后释放 runner**：分支的结果 join 回源会话后，其 runner 与 adapter 此前一直留在 registry 里直到进程重启，连带占着工具实例及其持有的 OS 资源（Node REPL 子进程、xhs 工具的常驻线程与独立 HTTP 客户端）。现在 join 成功后由 `reclaim_branch()` 判断：没有订阅者、没有运行中或排队的回合，就在 `registry.remove()` 里停掉 adapter 释放这些资源；数据库记录不动，之后再发消息按 `get_or_rehydrate` 正常重建。测试：`backend/scripts/test_branch_reclaim.py`。
+
 # 2026-11-14
 
 - **插件系统 v2**：插件改为放在 `~/.augentia/plugins/<id>/` 下的 Python 包，在后端进程内加载，可以提供四种能力：Agent 工具（`<插件id>__<工具名>`，出现在 Agent 面板的工具选择里）、会话级配置（会话侧栏新增 Plugins 页签，按 schema 自动生成表单）、Hook（收到消息、调用模型前、生成回复后、工具调用前后、一轮结束）、常驻服务（全局或每个会话一份，崩溃自动重启，运行记录和日志入库）。插件可以向界面推送状态卡片和按钮（action），插件页面 `/plugins` 已重写。设计与接口见 `backend/app/plugins/README.md`。

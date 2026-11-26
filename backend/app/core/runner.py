@@ -135,6 +135,16 @@ class SessionRunner:
         return self._turn_task is not None or not self._inbox.empty()
 
     @property
+    def has_subscribers(self) -> bool:
+        """A client websocket is attached to this runner.
+
+        Callers that may stop the runner (e.g. reclaiming a finished branch)
+        check this first: a subscriber holds this object for the life of its
+        connection, so stopping it would leave that viewer silently dead.
+        """
+        return bool(self._subscribers)
+
+    @property
     def has_turn(self) -> bool:
         """A turn is running or queued (between-turns jobs and compressions
         don't count: they wait their turn on the queue anyway)."""

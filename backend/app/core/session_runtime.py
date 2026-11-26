@@ -148,10 +148,39 @@ async def join_branch(branch_id: str, db: IAgentDatabase, registry: AdapterRegis
             # Possibly the last pending result: pending_joins changed.
             runner.broadcast(StreamEvent(type=StreamEventType.STATUS, data=SESSION_CHANGED))
     if row is not None:
-        try:
-            registry.get(branch_id).on_turn_finished = None
-        except KeyError:
-            pass
+        await reclaim_branch(branch_id, registry)
+
+
+async def reclaim_branch(branch_id: str, registry: AdapterRegistry) -> bool:
+    """Drop a joined branch's runner once nothing is driving it.
+
+    A fork-dispatch branch is finished as soon as its result is joined: no turn
+    is running, nothing is queued, and the next message someone sends it goes
+    through `get_or_rehydrate` like any other idle session. Meanwhile the
+    runner pins the adapter, its tool instances, and whatever OS resources
+    those own — a Node REPL subprocess, an xhs worker thread and its own HTTP
+    client — none of which are released until `stop()` runs. A gateway that
+    starts thousands of branches a day grew without bound on exactly that.
+
+    Persisted rows are untouched: the branch keeps its history and status, so
+    rehydration is invisible to clients.
+
+    Returns whether a runner was actually removed. Nothing happens while a
+    client is subscribed (its websocket holds this runner object) or while a
+    turn is still running or queued.
+    """
+    try:
+        runner = registry.get(branch_id)
+    except KeyError:
+        return False
+    runner.on_turn_finished = None
+    if runner.has_subscribers or runner.is_busy:
+        logger.debug("keeping branch runner session=%s (subscribers=%s busy=%s)",
+                     branch_id, runner.has_subscribers, runner.is_busy)
+        return False
+    await registry.remove(branch_id)
+    logger.info("reclaimed joined branch session=%s", branch_id)
+    return True
 
 
 async def join_pending_branches(db: IAgentDatabase, registry: AdapterRegistry) -> int:
