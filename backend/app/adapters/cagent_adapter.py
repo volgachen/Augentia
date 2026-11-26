@@ -40,6 +40,7 @@ from app.adapters import plugin_hooks
 from app.adapters.model_params import (
     DEFAULT_API_FORMAT, resolve_model_params, validate_api_format,
 )
+from app.adapters.openai_client import get_shared_client
 from app.adapters.tools.base import (  # noqa: F401 — BaseTool for type hints
     IMAGE_OMITTED_MARKER, BaseTool, ToolOutput,
 )
@@ -466,12 +467,10 @@ class CAgentAdapter(BaseAgentAdapter):
             self._model_name if self._model_name != "gpt-4o"
             else os.getenv("OPENAI_MODEL", self._model_name)
         )
-        kwargs: dict = {}
-        if base_url:
-            kwargs["base_url"] = base_url
-        if api_key:
-            kwargs["api_key"] = api_key
-        self._client = AsyncOpenAI(**kwargs)
+        # One client — and so one connection pool — per endpoint for the whole
+        # process, not one per session: see app.adapters.openai_client. This
+        # session never closes it; stop() only drops the reference.
+        self._client = get_shared_client(base_url, api_key)
         self._tools, self._tool_warnings = resolve_tools(self._tool_names)
         for warning in self._tool_warnings:
             logger.warning("session=%s %s", self.session_id, warning)
@@ -777,6 +776,10 @@ class CAgentAdapter(BaseAgentAdapter):
                 await tool.aclose()
             except Exception:
                 logger.exception("tool aclose failed: %s", tool.name)
+        # The client is shared by every session on this endpoint (see
+        # app.adapters.openai_client); closing it here would cut off every
+        # other session mid-turn. Drop the reference and nothing more — the
+        # app closes it once, at shutdown.
         self._client = None
 
     def current_system_prompt(self) -> str | None:

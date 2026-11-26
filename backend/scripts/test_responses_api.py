@@ -420,14 +420,16 @@ def test_rest() -> None:
 
 async def main() -> int:
     test_translation()
-    original = cagent_module.AsyncOpenAI
-    cagent_module.AsyncOpenAI = FakeClient
+    # The adapter no longer builds its own client; it asks the shared cache, so
+    # that is where a fake goes in.
+    original = cagent_module.get_shared_client
+    cagent_module.get_shared_client = lambda *a, **k: FakeClient()
     try:
         with tempfile.TemporaryDirectory() as tmp:
             await test_engine(MockMemoryDatabase(), Path(tmp))
         await asyncio.to_thread(test_rest)
     finally:
-        cagent_module.AsyncOpenAI = original
+        cagent_module.get_shared_client = original
     if FAILURES:
         print(f"\n{len(FAILURES)} CHECK(S) FAILED")
         return 1

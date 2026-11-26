@@ -14,6 +14,7 @@ from app.auth import is_request_authenticated, validate_auth_config
 from app.config import get_settings
 from app.db.deps import get_db, init_db, close_db
 from app.adapters.registry import get_registry as get_session_registry
+from app.adapters.openai_client import close_shared_clients
 from app.plugins.host import get_plugin_host
 from app.routers import agents, attachments, auth, sessions, share, fs, plugins, tools, tasks
 
@@ -39,6 +40,9 @@ async def lifespan(app: FastAPI):
     finally:
         await plugin_host.shutdown()
         await close_db()
+        # Sessions share one AsyncOpenAI per endpoint and never close it
+        # themselves (app.adapters.openai_client); this is the single owner.
+        await close_shared_clients()
 
 
 settings = get_settings()

@@ -5,8 +5,8 @@ import time
 from urllib.parse import urlparse, urlunparse
 
 import httpx
-from openai import AsyncOpenAI
 
+from app.adapters.openai_client import get_shared_client
 from app.adapters.tools.base import BaseTool
 from app.adapters.tools.registry import register_tool
 
@@ -42,6 +42,25 @@ def _build_summary_prompt(markdown_content: str, user_prompt: str) -> str:
         f"{user_prompt}\n\n"
         f"{_SUMMARY_GUIDELINES}"
     )
+
+
+async def _summarize(markdown_content: str, user_prompt: str) -> str:
+    """Summarize fetched content with the secondary model.
+
+    Uses the process-wide client (app.adapters.openai_client) and never closes
+    it: this tool used to build an AsyncOpenAI per call and drop it, which left
+    one abandoned connection pool per summarization.
+    """
+    summary_model = os.getenv("WEB_FETCH_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    client = get_shared_client(os.getenv("OPENAI_BASE_URL"), os.getenv("OPENAI_API_KEY"))
+    response = await client.chat.completions.create(
+        model=summary_model,
+        messages=[{
+            "role": "user",
+            "content": _build_summary_prompt(markdown_content, user_prompt),
+        }],
+    )
+    return response.choices[0].message.content or ""
 
 
 def _strip_html(text: str) -> str:
@@ -168,25 +187,8 @@ class WebFetchTool(BaseTool):
             truncated = True
 
         # ── secondary model summarization ──────────────────────────────
-        summary_prompt = _build_summary_prompt(text, prompt)
-
-        base_url = os.getenv("OPENAI_BASE_URL")
-        api_key = os.getenv("OPENAI_API_KEY")
-        summary_model = os.getenv("WEB_FETCH_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-
-        client_kwargs: dict = {}
-        if base_url:
-            client_kwargs["base_url"] = base_url
-        if api_key:
-            client_kwargs["api_key"] = api_key
-
         try:
-            client = AsyncOpenAI(**client_kwargs)
-            response = await client.chat.completions.create(
-                model=summary_model,
-                messages=[{"role": "user", "content": summary_prompt}],
-            )
-            summary = response.choices[0].message.content or ""
+            summary = await _summarize(text, prompt)
         except Exception as e:
             logger.exception("secondary model summarization failed")
             summary = (

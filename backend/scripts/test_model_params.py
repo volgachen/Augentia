@@ -214,8 +214,11 @@ def test_agent_api_validation() -> bool:
 
 
 async def main() -> int:
-    original = cagent_adapter_module.AsyncOpenAI
-    cagent_adapter_module.AsyncOpenAI = FakeClient
+    # The adapter no longer builds its own client; it asks the shared cache, so
+    # that is where a fake goes in. Callables are fine: the adapter only needs
+    # a client-shaped object.
+    original = cagent_adapter_module.get_shared_client
+    cagent_adapter_module.get_shared_client = lambda *a, **k: FakeClient()
     try:
         db = MockMemoryDatabase()
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,7 +229,7 @@ async def main() -> int:
             ]
         results.append(test_agent_api_validation())
     finally:
-        cagent_adapter_module.AsyncOpenAI = original
+        cagent_adapter_module.get_shared_client = original
     if all(results):
         ok("ALL MODEL PARAMS TESTS PASSED")
         return 0
