@@ -55,14 +55,6 @@ app = FastAPI(
     openapi_url=None if settings.auth_enabled else "/openapi.json",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.allowed_origins if settings.auth_enabled else ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):
     public_paths = {"/health", "/api/v1/auth/login", "/api/v1/auth/me"}
@@ -73,6 +65,20 @@ async def require_authentication(request: Request, call_next):
         if not is_request_authenticated(request, settings):
             return JSONResponse(status_code=401, content={"detail": "authentication required"})
     return await call_next(request)
+
+
+# Registered AFTER the auth middleware on purpose: Starlette wraps the most
+# recently added middleware outermost, so CORS runs first. That lets
+# credential-less preflight (OPTIONS) requests be answered by CORS instead of
+# being rejected with 401, and also puts CORS headers on 401 responses so the
+# frontend can read them.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins if settings.auth_enabled else ["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 app.include_router(auth.router, prefix="/api/v1")
