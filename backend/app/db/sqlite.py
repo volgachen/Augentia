@@ -60,6 +60,8 @@ _SESSION_SELECT = (
     "SELECT s.*, p.content AS prompt_text FROM sessions s "
     "LEFT JOIN system_prompts p ON p.id = s.system_prompt_id"
 )
+# The session list: same columns, but no prompt text (see list_session_summaries).
+_SESSION_SUMMARY_SELECT = "SELECT s.*, NULL AS prompt_text FROM sessions s"
 
 
 def _system_prompt(row: sqlite3.Row) -> SystemPrompt:
@@ -593,6 +595,10 @@ class SqliteDatabase(IAgentDatabase):
 
     async def list_sessions(self) -> list[Session]:
         rows = self._rows(f"{_SESSION_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
+        return [_session(r) for r in rows]
+
+    async def list_session_summaries(self) -> list[Session]:
+        rows = self._rows(f"{_SESSION_SUMMARY_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
         return [_session(r) for r in rows]
 
     async def update_session_status(self, session_id: str, status: SessionStatus) -> Session:

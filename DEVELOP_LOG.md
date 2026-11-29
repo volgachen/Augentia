@@ -1,3 +1,8 @@
+# 2026-11-29
+
+- **会话列表不再返回系统提示词**：`GET /api/v1/sessions` 此前给每个会话都带上完整的 `system_prompt_snapshot`（每份数千字），占了返回体的九成以上；约 9300 个会话的部署上列表达 150 MB，其中提示词占 141 MB，而列表的所有使用方（前端、插件表单、微信插件、xhs-augentia 的 `list_subagents`）都不读这个字段。现在列表走新增的 `db.list_session_summaries()`，SQL 层就不再 JOIN `system_prompts`，响应里也不再有这个键；`system_prompt_id` 照常返回，`GET /sessions/{id}` 仍返回完整提示词。内部的 `db.list_sessions()` 保持不变：`ensure_system_prompt_snapshot` 会把空提示词当作"从未启动"并重新生成写回，所以不带提示词的会话对象不能交给建 runner 的代码。本机 462 个会话的实测：6.4 MB → 0.4 MB。测试：`backend/scripts/test_session_list_payload.py`。
+- **前端拉取会话列表时不再无谓地触发重渲染**：`hydrateSessions` 此前每次都给每个会话生成新对象，即使什么都没变，所有订阅会话 store 的组件也会重新渲染。现在逐字段比较（不只看 `updated_at`，因为 `pending_joins` 这类计算字段变化时时间戳不变），没变的会话沿用原对象，全部没变时整个 state 原样返回。提醒（等待回复、等待确认的 toast 与未读标记）的判断逻辑不变。检查：`frontend/scripts/check-hydrate.mjs`（用 vite 打包真实的 store 模块、替换 API 客户端后在 Node 里驱动）。
+
 # 2026-11-26
 
 - **模型客户端改为进程内共享**：此前每个会话各自 new 一个 `AsyncOpenAI`，且 `stop()` 只把引用置空、从不关闭，于是每个会话常驻一个 httpx 连接池。会话数涨到约 4900 时进程挂着约 4900 条空闲连接（其中 1400 余条停在 CLOSE_WAIT，httpx 只有复用连接时才会发现对端的 FIN），最终耗尽本机套接字缓冲区，新建连接报 WinError 10055。现改为 `backend/app/adapters/openai_client.py`：按 `(base_url, api_key)` 进程内缓存，每个端点一份连接池，空闲时最多保留 100 条；会话的 `stop()` 只释放引用，应用关闭时统一 `close_shared_clients()`。`web_fetch` 的摘要请求改为复用同一个客户端（该工具此前每次调用都新建、丢弃一个）。并发请求互不影响，因为客户端不持有请求状态，连接由池按请求分发。测试：`backend/scripts/test_shared_openai_client.py`。

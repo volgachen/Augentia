@@ -147,6 +147,20 @@ class IAgentDatabase(ABC):
     async def list_sessions(self) -> List[Session]: pass
 
     @abstractmethod
+    async def list_session_summaries(self) -> List[Session]:
+        """Like list_sessions, but system_prompt_snapshot is left None.
+
+        For the session list API only. The prompt text is by far the largest
+        part of a session row (thousands of characters, shared by most
+        sessions), and no list consumer reads it; skipping the join keeps it
+        out of the query, not just the response.
+
+        Never hand these to anything that builds a runner:
+        ensure_system_prompt_snapshot treats a missing snapshot as "never
+        started" and would write a freshly computed prompt over the real one.
+        """
+
+    @abstractmethod
     async def update_session_status(self, session_id: str, status: SessionStatus) -> Session: pass
 
     @abstractmethod

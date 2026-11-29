@@ -289,6 +289,8 @@ _SESSION_SELECT = (
     "SELECT s.*, p.content AS prompt_text FROM sessions s "
     "LEFT JOIN system_prompts p ON p.id = s.system_prompt_id"
 )
+# The session list: same columns, but no prompt text (see list_session_summaries).
+_SESSION_SUMMARY_SELECT = "SELECT s.*, NULL AS prompt_text FROM sessions s"
 
 
 def _row_to_system_prompt(row: dict[str, Any]) -> SystemPrompt:
@@ -911,6 +913,14 @@ class MySqlDatabase(IAgentDatabase):
         async with self._pool.acquire() as conn:
             async with conn.cursor(DictCursor) as cur:
                 await cur.execute(f"{_SESSION_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
+                rows = await cur.fetchall()
+        return [_row_to_session(r) for r in rows]
+
+    async def list_session_summaries(self) -> list[Session]:
+        async with self._pool.acquire() as conn:
+            async with conn.cursor(DictCursor) as cur:
+                await cur.execute(
+                    f"{_SESSION_SUMMARY_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
                 rows = await cur.fetchall()
         return [_row_to_session(r) for r in rows]
 

@@ -375,11 +375,15 @@ async def _session_created(session: Session) -> None:
     await host.event_bus.publish(PluginEvent(type="session.created", data=session.model_dump(mode="json")))
 
 
-@router.get("", response_model=list[Session])
+@router.get("", response_model=list[Session],
+            response_model_exclude={"__all__": {"system_prompt_snapshot"}})
 async def list_sessions(db: IAgentDatabase = Depends(get_db)):
     # status is DISPATCHING while fork-dispatch results are pending (see
     # app.core.dispatching); pending_joins says how many.
-    return await dispatching.view_all(db, await db.list_sessions())
+    # The list leaves out system_prompt_snapshot (thousands of characters per
+    # session, almost all of the payload, and read by no list consumer); it
+    # stays on GET /sessions/{id}. system_prompt_id is still listed.
+    return await dispatching.view_all(db, await db.list_session_summaries())
 
 
 @router.get("/{session_id}", response_model=Session)

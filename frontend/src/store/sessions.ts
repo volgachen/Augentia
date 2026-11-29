@@ -34,6 +34,30 @@ function shouldMarkAttentionUnread(
   );
 }
 
+// Field-by-field equality of two session snapshots (values are JSON: strings,
+// numbers, booleans, null, and plain objects such as model_params). Every
+// field counts, not just updated_at: computed fields like pending_joins and
+// the DISPATCHING status change without touching the timestamp.
+export function sameSession(a: Session, b: Session): boolean {
+  return sameJson(a, b);
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ak = Object.keys(a as object);
+  const bk = Object.keys(b as object);
+  if (ak.length !== bk.length) return false;
+  const bo = b as Record<string, unknown>;
+  return ak.every(
+    (k) => Object.prototype.hasOwnProperty.call(bo, k)
+      && sameJson((a as Record<string, unknown>)[k], bo[k]),
+  );
+}
+
 function sessionDisplayName(session: Session): string {
   return session.title?.trim() || `Session ${session.id.slice(0, 8)}…`;
 }
@@ -478,6 +502,11 @@ export const useStore = create<Store>((set, get) => {
         const next = Object.fromEntries(
           Object.entries(s.sessions).filter(([id]) => remoteIds.has(id)),
         ) as Record<string, SessionEntry>;
+        // Whether anything differs from the current store. When nothing does,
+        // the current state is returned as is: zustand compares by identity,
+        // so a fresh object here would re-render every subscriber of
+        // `sessions` on every poll even though no session changed.
+        let changed = Object.keys(next).length !== Object.keys(s.sessions).length;
         for (const session of remote) {
           const existing = next[session.id];
           if (existing) {
@@ -499,14 +528,22 @@ export const useStore = create<Store>((set, get) => {
                 });
               }
             }
+            const attentionUnread = isCurrent
+              ? false
+              : existing.attentionUnread || becameWaiting;
+            // Unchanged session and flag: keep the entry object itself.
+            if (attentionUnread === existing.attentionUnread
+                && sameSession(existing.session, session)) {
+              continue;
+            }
+            changed = true;
             next[session.id] = {
               ...existing,
               session,
-              attentionUnread: isCurrent
-                ? false
-                : existing.attentionUnread || becameWaiting,
+              attentionUnread,
             };
           } else {
+            changed = true;
             next[session.id] = {
               session,
               events: [],
@@ -517,7 +554,7 @@ export const useStore = create<Store>((set, get) => {
             };
           }
         }
-        return { sessions: next };
+        return changed ? { sessions: next } : s;
       });
     },
 
