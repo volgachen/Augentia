@@ -629,7 +629,7 @@ export default function LiveConsole() {
           <p className="text-xs text-red-400 break-all">{modeError.text}</p>
         )}
         {/* Two columns of toggles: tool display on the left; deleted
-            messages with auto-scroll (while running) below it on the right. */}
+            messages with auto-scroll below it on the right. */}
         <div className="flex items-start gap-4">
           <div className="flex flex-col items-start gap-1">
             <label className="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer select-none">
@@ -666,16 +666,17 @@ export default function LiveConsole() {
               />
               显示已删除消息
             </label>
-            {session.status === "RUNNING" && (
-              <label className="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={autoScroll}
-                  onChange={(e) => handleAutoScrollChange(e.target.checked)}
-                />
-                自动滚动到底部
-              </label>
-            )}
+            <label
+              className="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer select-none"
+              title="有新消息时滚动到最下方（从某条消息的链接打开时不跟随）"
+            >
+              <input
+                type="checkbox"
+                checked={autoScroll}
+                onChange={(e) => handleAutoScrollChange(e.target.checked)}
+              />
+              自动滚动到底部
+            </label>
           </div>
         </div>
         </div>
