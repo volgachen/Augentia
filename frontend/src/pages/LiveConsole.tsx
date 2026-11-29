@@ -46,6 +46,7 @@ export default function LiveConsole() {
   const divergeFromMessage = useStore((s) => s.divergeFromMessage);
   const deleteMessage = useStore((s) => s.deleteMessage);
   const deleteMessages = useStore((s) => s.deleteMessages);
+  const editMessage = useStore((s) => s.editMessage);
   const setShowDeleted = useStore((s) => s.setShowDeleted);
   const setDispatchMode = useStore((s) => s.setDispatchMode);
   const [modeError, setModeError] = useState<{ scope: string; text: string } | null>(null);
@@ -412,6 +413,14 @@ export default function LiveConsole() {
     }
   };
 
+  // Errors propagate to the editor, which shows them and stays open.
+  const handleEditText = async (messageId: string, text: string) => {
+    if (!sessionId || generating || session.status === "WAITING_CONFIRM") {
+      throw new Error("会话运行中，请等这一轮结束后再改");
+    }
+    await editMessage(sessionId, messageId, text);
+  };
+
   const handleDeleteSelected = async () => {
     if (!sessionId || busyForSelection || selectBusy || selectedIndexes.length === 0) return;
     // The first row of each entry: a tool call's is its model output, which
@@ -776,6 +785,7 @@ export default function LiveConsole() {
                 onSubmitEdit={handleRetrySend}
                 onDiverge={handleDiverge}
                 onDelete={handleDelete}
+                onEditText={handleEditText}
               />
               </div>
               </div>

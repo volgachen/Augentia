@@ -233,6 +233,8 @@ export interface StreamEvent {
   // Client-only: in a branch, the id of the session that owns this row (the
   // branch borrows it, read-only: no delete, rewrite or compression there).
   borrowedFrom?: string;
+  // Client-only: when the row's text was edited by hand (metadata.edited_at).
+  editedAt?: string;
   // Client-only, on "compression" events loaded from history.
   compression?: CompressionInfo;
 }

@@ -261,6 +261,12 @@ export const api = {
       request<{ deleted_ids: string[] }>(`/sessions/${id}/messages/${messageId}`, {
         method: "DELETE",
       }),
+    // Replace a past message's text (no turn runs); returns the new row.
+    editMessage: (id: string, messageId: string, content: string) =>
+      request<Message>(`/sessions/${id}/messages/${messageId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ content }),
+      }),
     // Several entries at once (multi-select); all or nothing.
     deleteMessages: (id: string, messageIds: string[]) =>
       request<{ deleted_ids: string[] }>(`/sessions/${id}/messages/delete`, {

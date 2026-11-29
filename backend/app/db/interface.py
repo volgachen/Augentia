@@ -239,6 +239,19 @@ class IAgentDatabase(ABC):
         {"deleted_by": "user"} for the delete button.
         """
 
+    @abstractmethod
+    async def replace_message(
+        self, session_id: str, message_id: str, content: str, metadata: dict,
+    ) -> Message:
+        """Atomically swap a live row for an edited copy; return the new row.
+
+        The old row is soft-deleted with {"edited_to": <new id>} merged into its
+        metadata. The new row keeps its role, from_session_id and created_at
+        (so it takes the old row's place) and gets `content` and `metadata`
+        as given. No message.created event: nothing new was said. KeyError if
+        the row is not a live row of this session.
+        """
+
     # ------- v2 plugin service runs / logs -------
     @abstractmethod
     async def create_service_run(

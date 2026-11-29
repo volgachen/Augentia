@@ -24,6 +24,7 @@ from app.core.branch_join import is_branch_summary, joined_result_for, joined_tu
 from app.core import dispatching
 from app.core.compressed import COMPRESSED_BY, DELETED_BY, is_completed_mark, is_summary
 from app.core.borrowed import BORROWED_FROM, is_borrowed
+from app.core.edited import EDITED_TO, NotEditable, original_id, replacement
 from app.core.workspace import (
     copy_workspace,
     create_git_worktree,
@@ -905,8 +906,11 @@ async def compressed_messages(db: IAgentDatabase, session_id: str, summary_id: s
         return transcript_messages(await joined_turn_rows(db, joined), include_compression=True)
     if not any(m.id == summary_id and is_summary(m) for m in rows):
         raise KeyError(f"Summary '{summary_id}' not found")
+    # An edited summary still stands for what the original covered: those
+    # rows name the first id of its edit chain (app.core.edited).
+    covered_by = original_id({m.id: m for m in rows}, summary_id)
     return transcript_messages(
-        [m for m in rows if (m.metadata or {}).get(COMPRESSED_BY) == summary_id],
+        [m for m in rows if (m.metadata or {}).get(COMPRESSED_BY) == covered_by],
         include_compression=True,
     )
 
@@ -942,11 +946,25 @@ async def locate_message(db: IAgentDatabase, session_id: str, message_id: str) -
     else:
         role = current.role
     deleted = False
+    followed: set[str] = set()
     while current.deleted_at is not None:
         metadata = current.metadata or {}
         if metadata.get(DELETED_BY) == "user":
             deleted = True
             break
+        edited_to = metadata.get(EDITED_TO)
+        if edited_to:
+            # Replaced by an edit (app.core.edited): the current version
+            # stands where it was, so link to (or expand) that one instead.
+            if edited_to not in rows or edited_to in followed:
+                raise KeyError(message_id)
+            followed.add(edited_to)
+            if current.id == message_id:
+                message_id = edited_to
+            elif expand and expand[-1] == current.id:
+                expand[-1] = edited_to
+            current = rows[edited_to]
+            continue
         summary_id = metadata.get(COMPRESSED_BY)
         if not summary_id or summary_id not in rows or summary_id in expand:
             raise KeyError(message_id)
@@ -1169,6 +1187,62 @@ async def delete_message(
 
 class DeleteMessagesRequest(BaseModel):
     message_ids: list[str]
+
+
+class EditMessageRequest(BaseModel):
+    content: str
+
+
+@router.patch("/{session_id}/messages/{message_id}")
+async def edit_message(
+    session_id: str,
+    message_id: str,
+    body: EditMessageRequest,
+    db: IAgentDatabase = Depends(get_db),
+    registry: AdapterRegistry = Depends(get_registry),
+):
+    """Replace a past message's text (app.core.edited).
+
+    Editable: user input, agent replies (text only; their tool calls stay),
+    turn / range / branch summaries and whole-history summaries. The old row
+    is soft-deleted (metadata.edited_to) and an edited copy takes its place
+    (same created_at; metadata.edit_from, edited_at), so the next turn's model
+    sees the new text. Branches made before the edit keep the old version; an
+    edited summary still expands to what it replaced. Refused while the
+    session runs and for rows a branch borrows. The live runner is rebuilt.
+    Returns the new row.
+    """
+    if not body.content.strip():
+        raise HTTPException(status_code=422, detail="content must not be empty")
+    try:
+        session = await db.get_session(session_id)
+        messages = await db.get_messages(session_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    _refuse_while_running(registry, session, "edit")
+    target = next((m for m in messages if m.id == message_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Message '{message_id}' not found")
+    if is_borrowed(target):
+        raise HTTPException(status_code=400, detail=_BORROWED_READ_ONLY)
+    try:
+        content, metadata = replacement(target, body.content)
+    except NotEditable as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        row = await db.replace_message(session_id, message_id, content, metadata)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    logger.info("edit message session=%s old=%s new=%s role=%s",
+                session_id, message_id, row.id, row.role.value)
+    try:
+        registry.get(session_id)
+    except KeyError:
+        pass
+    else:
+        await registry.remove(session_id)
+        await get_or_rehydrate(session, db, registry)
+    return row
 
 
 @router.post("/{session_id}/messages/delete")

@@ -327,6 +327,20 @@ class MockMemoryDatabase(IAgentDatabase):
             max(m.created_at for m in visible) if visible else None)
         return changed
 
+    async def replace_message(self, session_id, message_id, content, metadata):
+        await self.get_session(session_id)
+        old = next((m for m in self._messages[session_id]
+                    if m.id == message_id and m.deleted_at is None), None)
+        if old is None:
+            raise KeyError(f"Message '{message_id}' not found")
+        new = Message(session_id=session_id, role=old.role, content=content,
+                      from_session_id=old.from_session_id, metadata=dict(metadata),
+                      created_at=old.created_at)
+        old.deleted_at = datetime.now(timezone.utc)
+        old.metadata = {**old.metadata, "edited_to": new.id}
+        self._messages[session_id].append(new)
+        return new.model_copy(deep=True)
+
     # ------- v2 plugin service runs / logs -------
 
     async def create_service_run(self, plugin_id, service, *, session_id=None, restart_count=0):

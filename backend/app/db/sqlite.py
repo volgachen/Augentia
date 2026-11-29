@@ -720,6 +720,35 @@ class SqliteDatabase(IAgentDatabase):
                 "UPDATE sessions SET last_message_at = ? WHERE id = ?", (latest["value"], session_id))
         return changed
 
+    async def replace_message(self, session_id: str, message_id: str, content: str,
+                              metadata: dict) -> Message:
+        await self.get_session(session_id)
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? AND id = ? AND deleted_at IS NULL",
+                (session_id, message_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Message '{message_id}' not found")
+            old = _message(row)
+            new = Message(session_id=session_id, role=old.role, content=content,
+                          from_session_id=old.from_session_id, metadata=dict(metadata),
+                          created_at=old.created_at)
+            self._conn.execute(
+                "UPDATE messages SET deleted_at = ?, metadata = ? WHERE session_id = ? AND id = ?",
+                (_iso(datetime.now(timezone.utc)),
+                 _metadata_json({**(old.metadata or {}), "edited_to": new.id}),
+                 session_id, message_id),
+            )
+            self._conn.execute(
+                """INSERT INTO messages
+                   (id, session_id, role, content, from_session_id, metadata, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (new.id, session_id, new.role.value, new.content, new.from_session_id,
+                 _metadata_json(new.metadata), _iso(new.created_at)),
+            )
+        return new
+
     # ------- v2 plugin service runs / logs -------
 
     async def create_service_run(self, plugin_id: str, service: str, *, session_id: str | None = None,

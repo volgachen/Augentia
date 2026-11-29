@@ -120,6 +120,101 @@ function ToolResultBody({ result, images }: { result: unknown; images?: ImageRef
   );
 }
 
+// Replace a message's text in place (PATCH .../messages/{id}): no turn runs,
+// the model sees the new text from the next turn on.
+function TextEditor({
+  initial,
+  onSave,
+  onCancel,
+}: {
+  initial: string;
+  onSave: (text: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const save = async () => {
+    if (!value.trim() || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave(value);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="flex flex-col gap-2 rounded-lg border border-teal-700 bg-teal-950/20 p-2">
+      <textarea
+        className="w-full bg-gray-950 border border-teal-600 rounded px-2 py-1.5 text-sm text-gray-100 font-mono resize-y focus:outline-none focus:border-teal-400"
+        rows={Math.min(20, Math.max(3, value.split("\n").length))}
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+        disabled={saving}
+        autoFocus
+      />
+      {error && <span className="text-xs text-red-400">保存失败：{error}</span>}
+      <div className="flex items-center justify-end gap-2">
+        <span className="mr-auto text-[11px] text-teal-400/70">
+          只替换这条消息的文字，不会重新生成；原文保留在历史记录里
+        </span>
+        <button
+          type="button"
+          onClick={onCancel}
+          disabled={saving}
+          className="px-3 py-1 rounded bg-gray-800 hover:bg-gray-700 text-xs text-gray-200"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          onClick={save}
+          disabled={!value.trim() || value === initial || saving}
+          className="px-3 py-1 rounded bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-xs text-white"
+        >
+          {saving ? "保存中…" : "保存修改"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function EditButton({ onEdit, disabled }: { onEdit: () => void; disabled: boolean }) {
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onEdit();
+      }}
+      disabled={disabled}
+      className="shrink-0 mt-0.5 p-0.5 rounded text-gray-600 opacity-40 group-hover:opacity-100 hover:text-teal-300 hover:bg-gray-800 disabled:opacity-20 disabled:cursor-not-allowed"
+      title="修改这条消息的文字（不重新生成）"
+      aria-label="Edit text"
+    >
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 20h9" />
+        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+      </svg>
+    </button>
+  );
+}
+
+function EditedBadge({ editedAt }: { editedAt?: string }) {
+  if (!editedAt) return null;
+  const when = new Date(editedAt);
+  return (
+    <span
+      className="ml-1 rounded bg-teal-950 px-1 text-[10px] text-teal-300 align-middle"
+      title={`手动修改于 ${isNaN(when.getTime()) ? editedAt : when.toLocaleString()}`}
+    >
+      已编辑
+    </span>
+  );
+}
+
 function EventLine({
   event,
   editing = false,
@@ -132,10 +227,13 @@ function EventLine({
   onSubmitEdit = () => {},
   onDiverge = () => {},
   onDelete,
+  onEditText,
   readOnly = false,
   noEdit = false,
 }: {
   event: StreamEvent;
+  // Replace the text in place (user input / reply); omit to hide the button.
+  onEditText?: (text: string) => Promise<void>;
   // Borrowed (branch) rows: diverge allowed, rewrite not.
   noEdit?: boolean;
   editing?: boolean;
@@ -164,6 +262,19 @@ function EventLine({
   const body =
     typeof event.data === "string" ? event.data : JSON.stringify(event.data);
   const hasImages = event.type === "user" && !!event.images?.length;
+  const [textEditing, setTextEditing] = useState(false);
+  if (textEditing && onEditText) {
+    return (
+      <TextEditor
+        initial={body}
+        onSave={async (text) => {
+          await onEditText(text);
+          setTextEditing(false);
+        }}
+        onCancel={() => setTextEditing(false)}
+      />
+    );
+  }
   if (event.type === "user" && editing) {
     return (
       <div className="flex flex-col gap-2 rounded-lg border border-indigo-700 bg-indigo-950/30 p-2">
@@ -223,8 +334,10 @@ function EventLine({
       >
         {prefix}
         {event.type === "tool_result" ? toOneLine(body) : body}
+        <EditedBadge editedAt={event.editedAt} />
         {hasImages && <ImageThumbs images={event.images} />}
       </div>
+      {onEditText && <EditButton onEdit={() => setTextEditing(true)} disabled={generating} />}
       {canDiverge && (
         <DivergeButton
           onDiverge={onDiverge}
@@ -334,8 +447,13 @@ function CompressionBlock({
   deleteDisabled = false,
   onDiverge,
   deriving = false,
+  onEditText,
+  editDisabled = false,
 }: {
   group: CompressionGroup;
+  // Replace the summary's text in place; omit to hide the button.
+  onEditText?: (text: string) => Promise<void>;
+  editDisabled?: boolean;
   onDelete?: () => void;
   deleteDisabled?: boolean;
   // Branch from this summary: the new session keeps history through it.
@@ -353,6 +471,7 @@ function CompressionBlock({
     () => !!summaryId && !!loadCompressed && focus.expand.has(summaryId),
   );
   const [load, setLoad] = useState<LoadState>({ status: "idle" });
+  const [textEditing, setTextEditing] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const collapsedFromStickyRef = useRef(false);
   const compressionKind = group.event.compression?.kind;
@@ -473,6 +592,18 @@ function CompressionBlock({
         </span>
         <span className="flex-1 border-t border-dashed border-emerald-800" />
       </button>
+      {textEditing && onEditText ? (
+        <div className="mt-1">
+          <TextEditor
+            initial={summary}
+            onSave={async (text) => {
+              await onEditText(text);
+              setTextEditing(false);
+            }}
+            onCancel={() => setTextEditing(false)}
+          />
+        </div>
+      ) : (
       <div className="group mt-1 flex items-start gap-1">
         <div
           className={`flex-1 min-w-0 rounded border px-2 py-1.5 font-mono text-xs whitespace-pre-wrap break-words ${
@@ -484,6 +615,7 @@ function CompressionBlock({
           }`}
         >
           {summary || "(empty summary)"}
+          <EditedBadge editedAt={group.event.editedAt} />
           {branch && (
             <a
               href={`/console/${branch.sessionId}`}
@@ -495,6 +627,7 @@ function CompressionBlock({
             </a>
           )}
         </div>
+        {onEditText && <EditButton onEdit={() => setTextEditing(true)} disabled={editDisabled} />}
         {onDiverge && (
           <DivergeButton
             onDiverge={onDiverge}
@@ -506,6 +639,7 @@ function CompressionBlock({
           <DeleteButton onDelete={onDelete} disabled={deleteDisabled} title={DELETE_TITLE.compression} />
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -528,6 +662,8 @@ export type ConsoleItemLineProps = {
   onDiverge?: (messageId: string) => void;
   // Delete a transcript entry by its message row id (omit to hide buttons).
   onDelete?: (messageId: string) => void;
+  // Replace a row's text in place (user input, reply, summary); omit to hide.
+  onEditText?: (messageId: string, text: string) => Promise<void>;
   // Internal: nesting level inside expanded compression boxes.
   compressionDepth?: number;
 };
@@ -611,12 +747,17 @@ function ConsoleItemLineInner(props: ConsoleItemLineProps) {
     onSubmitEdit,
     onDiverge,
     onDelete,
+    onEditText,
     compressionDepth = 0,
   } = props;
   // Borrowed history (in a branch) belongs to the source: no delete there.
   const borrowed = !!itemBorrowedFrom(item);
   const deleteHandler = (messageId: string | undefined) =>
     !readOnly && !borrowed && onDelete && messageId ? () => onDelete(messageId) : undefined;
+  const editHandler = (messageId: string | undefined) =>
+    !readOnly && !borrowed && onEditText && messageId
+      ? (text: string) => onEditText(messageId, text)
+      : undefined;
   if (isToolCallView(item)) {
     return (
       <ToolCallLine
@@ -635,6 +776,8 @@ function ConsoleItemLineInner(props: ConsoleItemLineProps) {
         depth={compressionDepth}
         onDelete={deleteHandler(item.event.message_id)}
         deleteDisabled={generating}
+        onEditText={editHandler(item.event.message_id)}
+        editDisabled={generating}
         onDiverge={
           !readOnly && onDiverge && item.event.message_id
             ? () => onDiverge(item.event.message_id!)
@@ -675,6 +818,9 @@ function ConsoleItemLineInner(props: ConsoleItemLineProps) {
         ["user", "assistant_message", "tool_result"].includes(item.type)
           ? deleteHandler(item.message_id)
           : undefined
+      }
+      onEditText={
+        ["user", "assistant_message"].includes(item.type) ? editHandler(item.message_id) : undefined
       }
     />
   );

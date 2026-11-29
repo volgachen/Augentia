@@ -155,6 +155,7 @@ async def write_join(db: IAgentDatabase, branch: Session, *, template: str | Non
         return None
     turn_id = (end.get("metadata") or {}).get("turn_id")
     existing = next((m for m in target_rows if is_branch_summary(m)
+                     and not (m.metadata or {}).get("edited_to")
                      and (m.metadata.get(JOINED_FROM) or {}).get("session_id") == branch.id
                      and (m.metadata.get(JOINED_FROM) or {}).get("turn_id") == turn_id), None)
     if existing is not None:

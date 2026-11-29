@@ -9,24 +9,29 @@ read-only from the branch (no delete, rewrite or compression there).
 They are shown as they were when the branch was made (the branch's
 created_at, the snapshot). Rows are never edited after they are written:
 only deleted_at is set and a reason merged into metadata (compressed_by /
-deleted_by). So the state at the snapshot can be rebuilt (as_of):
+deleted_by / edited_to). A manual edit (app.core.edited) adds a copy at the
+old row's created_at, dated by metadata.edited_at. So the state at the
+snapshot can be rebuilt (as_of):
 
 - deleted after the snapshot (a later delete, rewrite or compression in the
   source, or the source session deleted): live again, reason dropped;
 - deleted before it: stays deleted. One exception: a row compressed under a
   summary that is not among the borrowed rows at all (written at or after
-  the cutoff) would vanish with nothing standing in for it, so it is live.
+  the cutoff) would vanish with nothing standing in for it, so it is live;
+- an edited copy written after the snapshot: left out (the old version it
+  replaced is live again, by the first rule).
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from app.core.edited import EDITED_TO, edited_after
 from app.models.domain import Message
 
 # metadata key on borrowed rows: the session that owns the row.
 BORROWED_FROM = "borrowed_from"
-_DELETE_REASONS = ("compressed_by", "deleted_by")
+_DELETE_REASONS = ("compressed_by", "deleted_by", EDITED_TO)
 
 
 def aware(stamp: datetime | None) -> datetime | None:
@@ -50,6 +55,7 @@ def as_of(rows: list[Message], snapshot: datetime) -> list[Message]:
     """One session's rows from before a cutoff (deleted ones included), as they
     were at `snapshot`. Mutates and returns the given rows; pass copies."""
     snapshot = aware(snapshot)
+    rows[:] = [m for m in rows if not edited_after(m, snapshot)]
     present = {m.id for m in rows}
     for m in rows:
         deleted = aware(m.deleted_at)

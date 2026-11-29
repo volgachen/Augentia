@@ -124,6 +124,8 @@ export function messageToEvent(m: Message): StreamEvent {
   // Only the delete button counts: compressed originals also have deleted_at,
   // but they are ordinary content shown when their summary is expanded.
   if (m.metadata?.deleted_by === "user") event = { ...event, deleted: true };
+  const editedAt = m.metadata?.edited_at;
+  if (typeof editedAt === "string" && editedAt) event = { ...event, editedAt };
   const owner = m.metadata?.borrowed_from;
   if (typeof owner === "string" && owner) event = { ...event, borrowedFrom: owner };
   return event;
@@ -223,6 +225,7 @@ interface Store {
   divergeFromMessage: (sessionId: string, messageId: string) => Promise<string>;
   deleteMessage: (sessionId: string, messageId: string) => Promise<void>;
   deleteMessages: (sessionId: string, messageIds: string[]) => Promise<void>;
+  editMessage: (sessionId: string, messageId: string, content: string) => Promise<void>;
   setShowDeleted: (sessionId: string, show: boolean) => Promise<void>;
   compressSession: (sessionId: string, options?: CompressOptions) => Promise<CompressResult>;
   resolveConfirm: (sessionId: string, callId: string, approved: boolean, message?: string) => void;
@@ -411,6 +414,37 @@ export const useStore = create<Store>((set, get) => {
     };
 
     return socket;
+  };
+
+  // Run a history change that makes the backend rebuild the live runner
+  // (delete, edit), which closes this socket: drop it first, then reload the
+  // session and its history and reconnect, whether or not the change worked.
+  const reloadAround = async (sessionId: string, change: () => Promise<unknown>) => {
+    get().sessions[sessionId]?.socket?.close();
+    try {
+      await change();
+    } finally {
+      const [session, messages] = await Promise.all([
+        api.sessions.get(sessionId),
+        api.sessions.messages(sessionId, !!get().sessions[sessionId]?.showDeleted),
+      ]);
+      const socket = attachSocket(sessionId);
+      set((s) => {
+        const cur = s.sessions[sessionId];
+        if (!cur) return s;
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...cur,
+              session,
+              events: messages.map(messageToEvent),
+              socket,
+            },
+          },
+        };
+      });
+    }
   };
 
   return {
@@ -749,35 +783,16 @@ export const useStore = create<Store>((set, get) => {
     deleteMessage: (sessionId, messageId) => get().deleteMessages(sessionId, [messageId]),
 
     deleteMessages: async (sessionId, messageIds) => {
-      // The backend rebuilds the live runner, which closes this socket; drop
-      // it first and reconnect after reloading the trimmed history.
-      get().sessions[sessionId]?.socket?.close();
-      try {
+      await reloadAround(sessionId, async () => {
         if (messageIds.length === 1) await api.sessions.deleteMessage(sessionId, messageIds[0]);
         else await api.sessions.deleteMessages(sessionId, messageIds);
-      } finally {
-        const [session, messages] = await Promise.all([
-          api.sessions.get(sessionId),
-          api.sessions.messages(sessionId, !!get().sessions[sessionId]?.showDeleted),
-        ]);
-        const socket = attachSocket(sessionId);
-        set((s) => {
-          const cur = s.sessions[sessionId];
-          if (!cur) return s;
-          return {
-            sessions: {
-              ...s.sessions,
-              [sessionId]: {
-                ...cur,
-                session,
-                events: messages.map(messageToEvent),
-                socket,
-              },
-            },
-          };
-        });
-      }
+      });
     },
+
+    editMessage: async (sessionId, messageId, content) => {
+      await reloadAround(sessionId, () => api.sessions.editMessage(sessionId, messageId, content));
+    },
+
 
     updateWorkingDir: async (sessionId, workingDir, updatePrompt) => {
       // Like deleteMessage: the backend rebuilds a live runner, which closes

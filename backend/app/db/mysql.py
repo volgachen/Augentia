@@ -1101,6 +1101,45 @@ class MySqlDatabase(IAgentDatabase):
                 raise
         return changed
 
+    async def replace_message(self, session_id: str, message_id: str, content: str,
+                              metadata: dict) -> Message:
+        await self.get_session(session_id)
+        async with self._pool.acquire() as conn:
+            await conn.begin()
+            try:
+                async with conn.cursor(DictCursor) as cur:
+                    await cur.execute(
+                        """SELECT * FROM messages
+                           WHERE session_id = %s AND id = %s AND deleted_at IS NULL
+                           FOR UPDATE""",
+                        (session_id, message_id),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        raise KeyError(f"Message '{message_id}' not found")
+                    old = _row_to_message(row)
+                    new = Message(session_id=session_id, role=old.role, content=content,
+                                  from_session_id=old.from_session_id, metadata=dict(metadata),
+                                  created_at=old.created_at)
+                    await cur.execute(
+                        "UPDATE messages SET deleted_at = %s, metadata = %s WHERE id = %s",
+                        (datetime.now(timezone.utc),
+                         _metadata_json({**(old.metadata or {}), "edited_to": new.id}),
+                         message_id),
+                    )
+                    await cur.execute(
+                        """INSERT INTO messages
+                           (id, session_id, role, content, from_session_id, metadata, created_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                        (new.id, session_id, new.role.value, new.content, new.from_session_id,
+                         _metadata_json(new.metadata), new.created_at),
+                    )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+        return new
+
     # ------- v2 plugin service runs / logs -------
 
     async def create_service_run(self, plugin_id: str, service: str, *, session_id: str | None = None,
