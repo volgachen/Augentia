@@ -1,3 +1,8 @@
+# 2026-11-30
+
+- **关闭会话只标记会话本身**：`DELETE /sessions/{id}` 此前除了给会话打 `deleted_at`，还会把它所有未删除的消息打上同一个 `deleted_at`。这一步不需要：所有读消息的入口都先经过会话，会话标记已足以把它藏起来。而消息的 `deleted_at` 本身另有含义（被压缩进摘要、用户手动删除、编辑后被替换），连带标记把"会话已关闭"混了进去，分支借用（`core/borrowed.py::as_of`）和分支结果展开（`core/branch_join.py::joined_turn_rows`）只能靠时间戳把两者区分开。现在只标会话；那两处区分逻辑保留，用来照顾此前按旧方式删除的数据，不需要迁移。`soft_delete_session` 新增可选参数 `at`，可指定写入的删除时间。
+- **按时间批量关闭会话**：新增 `POST /api/v1/sessions/close-before`，请求体为 `{"before": "<带时区的时间>", "dry_run": true}`。关闭所有最后活动时间（`last_message_at`，为空时用 `created_at`）严格早于 `before` 的会话，每个都走与 `DELETE` 相同的逻辑（停 runner、未合并的分支先合并、通知插件）。`dry_run` 默认为 `true`，只返回统计、不做任何修改，传 `false` 才真正执行。以下会话会被跳过，并按原因计数：正在运行或等待工具确认的（`busy`）、有人开着连接在看的（`watched`）、开着 dispatch 模式或还有分支结果没合并回来的（`dispatching`）。同一批次共用一个 `deleted_at`，在返回结果和日志里都有记录；需要撤销时可以据此用一条 SQL 恢复：`UPDATE sessions SET deleted_at = NULL WHERE deleted_at = '<该值>'`。插件在删除时做的清理（例如微信插件解除绑定）不会随之恢复。不带时区或晚于当前时间的 `before` 返回 400。测试：`backend/scripts/test_close_sessions.py`。
+
 # 2026-11-29
 
 - **会话列表不再返回系统提示词**：`GET /api/v1/sessions` 此前给每个会话都带上完整的 `system_prompt_snapshot`（每份数千字），占了返回体的九成以上；约 9300 个会话的部署上列表达 150 MB，其中提示词占 141 MB，而列表的所有使用方（前端、插件表单、微信插件、xhs-augentia 的 `list_subagents`）都不读这个字段。现在列表走新增的 `db.list_session_summaries()`，SQL 层就不再 JOIN `system_prompts`，响应里也不再有这个键；`system_prompt_id` 照常返回，`GET /sessions/{id}` 仍返回完整提示词。内部的 `db.list_sessions()` 保持不变：`ensure_system_prompt_snapshot` 会把空提示词当作"从未启动"并重新生成写回，所以不带提示词的会话对象不能交给建 runner 的代码。本机 462 个会话的实测：6.4 MB → 0.4 MB。测试：`backend/scripts/test_session_list_payload.py`。

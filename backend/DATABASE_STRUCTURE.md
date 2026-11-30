@@ -63,7 +63,7 @@ Live/past sessions; form a tree via `parent_session_id`.
 | `created_at` | DATETIME(3) | NOT NULL |
 | `updated_at` | DATETIME(3) | NOT NULL |
 | `last_message_at` | DATETIME(3) | nullable |
-| `deleted_at` | DATETIME(3) | nullable; NULL means visible, non-NULL means soft-deleted |
+| `deleted_at` | DATETIME(3) | nullable; NULL means visible, non-NULL means soft-deleted (`DELETE /sessions/{id}`, `POST /sessions/close-before`; one batch shares one value). Only the session row is marked: its messages keep their own `deleted_at`. Sessions deleted before 2026-11-30 also had their live messages marked with the same value |
 
 Indexes: `idx_sessions_agent (agent_id)`, `idx_sessions_parent (parent_session_id)`.
 

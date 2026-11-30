@@ -23,7 +23,7 @@ from app.core.session_runtime import build_runner, get_or_rehydrate
 from app.core.branch_join import is_branch_summary, joined_result_for, joined_turn_rows
 from app.core import dispatching
 from app.core.compressed import COMPRESSED_BY, DELETED_BY, is_completed_mark, is_summary
-from app.core.borrowed import BORROWED_FROM, is_borrowed
+from app.core.borrowed import BORROWED_FROM, aware, is_borrowed
 from app.core.edited import EDITED_TO, NotEditable, original_id, replacement
 from app.core.workspace import (
     copy_workspace,
@@ -384,6 +384,125 @@ async def list_sessions(db: IAgentDatabase = Depends(get_db)):
     # session, almost all of the payload, and read by no list consumer); it
     # stays on GET /sessions/{id}. system_prompt_id is still listed.
     return await dispatching.view_all(db, await db.list_session_summaries())
+
+
+class CloseBeforeRequest(BaseModel):
+    # Sessions whose last activity (last_message_at, else created_at) is
+    # strictly before this are closed. Must carry a timezone.
+    before: datetime
+    # Default true: report what would be closed and change nothing.
+    dry_run: bool = True
+
+
+# How many closed / skipped ids a response lists (the counts are complete).
+_CLOSE_BEFORE_SAMPLE = 20
+
+# Why a session that matches the time is not closed, in the order checked.
+_SKIP_BUSY = "busy"                  # a turn running / queued, compressing, awaiting a tool confirm
+_SKIP_WATCHED = "watched"            # a client has its websocket open
+_SKIP_DISPATCHING = "dispatching"    # dispatch mode on, or branch results still to be joined
+_BUSY_STATUSES = (SessionStatus.RUNNING, SessionStatus.WAITING_CONFIRM, SessionStatus.COMPRESSING)
+
+
+def _last_activity(session: Session) -> datetime:
+    return aware(session.last_message_at or session.created_at)
+
+
+def _close_skip_reason(session: Session, registry: AdapterRegistry, pending: dict[str, int]) -> str | None:
+    """Why `session` must not be closed now (None: it may be)."""
+    try:
+        runner = registry.get(session.id)
+    except KeyError:
+        runner = None
+    if session.status in _BUSY_STATUSES or (runner is not None and runner.is_busy):
+        return _SKIP_BUSY
+    if runner is not None and runner.has_subscribers:
+        return _SKIP_WATCHED
+    if session.dispatch_mode or pending.get(session.id):
+        return _SKIP_DISPATCHING
+    return None
+
+
+@router.post("/close-before")
+async def close_sessions_before(
+    body: CloseBeforeRequest,
+    db: IAgentDatabase = Depends(get_db),
+    registry: AdapterRegistry = Depends(get_registry),
+):
+    """Close (soft-delete) every session whose last activity is before `before`.
+
+    Each one goes through the same steps as DELETE /sessions/{id}: runner
+    stopped, an unjoined branch joined, plugins told. Rows are kept, so
+    branches that borrow from a closed session and joined results that
+    expand into one keep working.
+
+    Skipped, and counted by reason: sessions busy in a turn, sessions a
+    client is watching, and sessions in dispatch mode or with branch results
+    still to come back (closing those would cut the join short).
+
+    The whole batch shares one deleted_at (returned), so it can be found
+    afterwards. dry_run (the default) closes nothing and reports the same
+    counts the real call would.
+    """
+    before = body.before
+    if before.tzinfo is None:
+        raise HTTPException(status_code=400, detail="before must include a timezone (e.g. 2026-11-01T00:00:00+08:00)")
+    now = datetime.now(timezone.utc)
+    if before > now:
+        raise HTTPException(status_code=400, detail="before must not be in the future")
+
+    sessions = [s for s in await db.list_session_summaries() if _last_activity(s) < before]
+    pending = await db.pending_joins()
+    to_close: list[Session] = []
+    skipped: dict[str, list[str]] = {}
+    for session in sessions:
+        reason = _close_skip_reason(session, registry, pending)
+        if reason is None:
+            to_close.append(session)
+        else:
+            skipped.setdefault(reason, []).append(session.id)
+
+    result = {
+        "before": before,
+        "dry_run": body.dry_run,
+        "matched": len(sessions),
+        "closed": 0,
+        "would_close": len(to_close),
+        "skipped": {reason: len(ids) for reason, ids in skipped.items()},
+        "skipped_sample": {reason: ids[:_CLOSE_BEFORE_SAMPLE] for reason, ids in skipped.items()},
+        "sample": [s.id for s in to_close[:_CLOSE_BEFORE_SAMPLE]],
+        "deleted_at": None,
+        "failed": [],
+    }
+    if body.dry_run:
+        logger.info("close-before dry run before=%s matched=%d would_close=%d skipped=%s",
+                    before.isoformat(), len(sessions), len(to_close), result["skipped"])
+        return result
+
+    # An unjoined branch is joined as it closes, which rehydrates its join
+    # target (get_or_rehydrate in join_branch). That target is never in this
+    # batch: a session with branch results pending is skipped above. So no
+    # session is woken here only to be closed a moment later.
+    stamp = now
+    closed = 0
+    failed: list[dict] = []
+    for session in to_close:
+        try:
+            await _close_session(session, db, registry, at=stamp)
+            closed += 1
+        except KeyError:
+            # Deleted by someone else since it was listed: already closed.
+            pass
+        except Exception as e:
+            logger.exception("close-before failed session=%s", session.id)
+            failed.append({"session_id": session.id, "error": str(e)})
+        # Yield between sessions so a large batch doesn't starve turns and
+        # websockets running on the same loop.
+        await asyncio.sleep(0)
+    result.update(closed=closed, deleted_at=stamp, failed=failed)
+    logger.warning("close-before before=%s closed=%d failed=%d skipped=%s deleted_at=%s",
+                   before.isoformat(), closed, len(failed), result["skipped"], stamp.isoformat())
+    return result
 
 
 @router.get("/{session_id}", response_model=Session)
@@ -1629,7 +1748,24 @@ async def delete_session(
         session = await db.get_session(session_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    await _close_session(session, db, registry)
 
+
+async def _close_session(
+    session: Session,
+    db: IAgentDatabase,
+    registry: AdapterRegistry,
+    *,
+    at: datetime | None = None,
+) -> None:
+    """What DELETE /sessions/{id} does, for one live session row.
+
+    Stops the runner, joins an unjoined fork-dispatch branch, marks the
+    session deleted (only the session: see soft_delete_session), and tells
+    plugins. `at` is the deleted_at to write (a bulk close passes one for
+    the whole batch). KeyError if the session was deleted meanwhile.
+    """
+    session_id = session.id
     await registry.remove(session_id)
     if session.join_into_session_id and not session.joined_message_id:
         # A fork-dispatch branch: join what it finished (stopping it above
@@ -1640,7 +1776,7 @@ async def delete_session(
             await join_branch(session_id, db, registry)
         except Exception:
             logger.exception("join on delete failed branch=%s", session_id)
-    await db.soft_delete_session(session_id)
+    await db.soft_delete_session(session_id, at=at)
     host = get_plugin_host()
     await host.session_deleted(session_id)
     await host.event_bus.publish(PluginEvent(type="session.deleted", data={"session_id": session_id}))

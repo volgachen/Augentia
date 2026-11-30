@@ -611,18 +611,14 @@ class SqliteDatabase(IAgentDatabase):
             raise KeyError(f"Session '{session_id}' not found")
         return await self.get_session(session_id)
 
-    async def soft_delete_session(self, session_id: str) -> None:
-        now = datetime.now(timezone.utc)
+    async def soft_delete_session(self, session_id: str, *, at: datetime | None = None) -> None:
+        now = at or datetime.now(timezone.utc)
         cur = self._execute(
             "UPDATE sessions SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
             (_iso(now), _iso(now), session_id),
         )
         if cur.rowcount == 0:
             raise KeyError(f"Session '{session_id}' not found")
-        self._execute(
-            "UPDATE messages SET deleted_at = ? WHERE session_id = ? AND deleted_at IS NULL",
-            (_iso(now), session_id),
-        )
 
     async def add_message(self, session_id: str, role: MessageRole, content: str, **kwargs: Any) -> Message:
         await self.get_session(session_id)

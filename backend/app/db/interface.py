@@ -164,7 +164,21 @@ class IAgentDatabase(ABC):
     async def update_session_status(self, session_id: str, status: SessionStatus) -> Session: pass
 
     @abstractmethod
-    async def soft_delete_session(self, session_id: str) -> None: pass
+    async def soft_delete_session(self, session_id: str, *, at: datetime | None = None) -> None:
+        """Mark the session deleted (deleted_at = `at`, default now); KeyError
+        if it is unknown or already deleted.
+
+        Only the session row: its messages keep their own deleted_at, which
+        means something else (compressed, removed by the user, replaced by an
+        edit). Every path that reads a session's messages goes through the
+        session first, so hiding the session hides them. Rows deleted by this
+        method before that changed share the session's deleted_at instead;
+        readers that rebuild a deleted session's history (branch_join's
+        joined_turn_rows, borrowed.as_of) still treat those as live.
+
+        `at` lets a bulk close give a whole batch one timestamp, so the batch
+        can be found (and undone by hand) afterwards.
+        """
 
     @abstractmethod
     async def add_message(

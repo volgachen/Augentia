@@ -262,8 +262,10 @@ async def joined_turn_rows(db: IAgentDatabase, summary: Message) -> list[Message
     except KeyError:
         return []
     if branch.deleted_at is not None:
-        # Deleting a session soft-deletes its live rows at the same instant;
-        # show those as they were (rows deleted earlier keep their reason).
+        # Sessions deleted before soft_delete_session stopped touching
+        # messages had their live rows soft-deleted at the same instant; show
+        # those as they were (rows deleted earlier keep their reason). Rows
+        # of sessions deleted since are live already and never match.
         rows = [_undeleted(m) if m.deleted_at == branch.deleted_at else m for m in rows]
     summary_id = joined.get("summary_id")
     if summary_id:

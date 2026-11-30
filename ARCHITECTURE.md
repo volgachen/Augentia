@@ -128,7 +128,8 @@ class IAgentDatabase(ABC):
 | GET / PUT / DELETE | `/api/v1/agents/{agent_id}` | Get, update, or delete an agent template |
 | GET | `/api/v1/tools` | List selectable tools (built-in and plugin) with description, source and default approval |
 | POST | `/api/v1/sessions` | Create and start a session |
-| GET | `/api/v1/sessions` | List sessions |
+| GET | `/api/v1/sessions` | List sessions (without `system_prompt_snapshot`; `GET /sessions/{id}` has it) |
+| POST | `/api/v1/sessions/close-before` | `{before, dry_run?}`: close every session whose last activity (`last_message_at`, else `created_at`) is strictly before `before` (must carry a timezone; not in the future), each as `DELETE /sessions/{id}` does. `dry_run` defaults to true and changes nothing. Skipped and counted by reason: `busy` (a turn running or queued, compressing, awaiting a tool confirm), `watched` (a websocket open), `dispatching` (dispatch mode, or branch results still to come back). Returns `{matched, would_close, closed, skipped, skipped_sample, sample, deleted_at, failed}`; the batch shares one `deleted_at` |
 | GET | `/api/v1/sessions/{session_id}` | Get session status |
 | PATCH | `/api/v1/sessions/{session_id}` | Rename a session |
 | GET | `/api/v1/sessions/{session_id}/locate/{message_id}` | Where a message sits in the transcript (`{expand, role, deleted}`: summaries to open, outermost first), for the console's `?m=` links. Also finds a row of a fork-dispatch branch shown inside a joined result (looked up by id, so only that branch is read); the share page's `/share/{id}/locate/{message_id}` uses the same lookup |
@@ -145,7 +146,7 @@ class IAgentDatabase(ABC):
 | POST | `/api/v1/sessions/{session_id}/messages` | Send a message into a session. With `reply: false` the message is only added to the history as context (a user row, written between turns, no `turn_end`, no model call; returns `{status: "added", message_id}`): the next turn's model sees it right before that turn's input, and turn compression keeps it as written (also in dispatch mode, where it goes into the session itself). Optional `turn_overrides` sets `max_steps`, `step_reminder_at`, `step_reminder`, `tool_limit_at`, `tool_limit_message`, `turn_compression_tool_call_threshold`, `turn_compression_instruction`, `turn_compression_marker` for this turn only (`null` turns `step_reminder_at` / `tool_limit_at` / `turn_compression_tool_call_threshold` off; `turn_compression_marker` `null` or `""` means no marker message, and without a custom instruction the default instruction follows the turn's marker); recorded on the user row as `metadata.turn_overrides` |
 | POST | `/api/v1/sessions/{session_id}/messages/{message_id}/retry` | Rewrite from a user message: delete it and everything after, then send the edited text; accepts `turn_overrides` too (not inherited from the edited message) |
 | GET | `/api/v1/sessions/{session_id}/tasks` | Get the session's task list |
-| DELETE | `/api/v1/sessions/{session_id}` | Terminate a session |
+| DELETE | `/api/v1/sessions/{session_id}` | Close a session: stop its runner, join it first if it is an unjoined fork-dispatch branch, soft-delete the session row (its messages are left as they are, so branches borrowing from it and joined results expanding into it keep working), notify plugins (`session.deleted`). No undo endpoint |
 | WS | `/api/v1/sessions/{session_id}/stream` | Real-time session event stream |
 | GET / PUT | `/api/v1/sessions/{session_id}/config` | Session config file (tool permissions, `plugins` section; plugin secrets masked) |
 | GET | `/api/v1/sessions/{session_id}/plugins` | Plugins configurable for the session, with effective config, UI card and service state |

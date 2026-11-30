@@ -243,14 +243,11 @@ class MockMemoryDatabase(IAgentDatabase):
         session.updated_at = datetime.now(timezone.utc)
         return session
 
-    async def soft_delete_session(self, session_id: str) -> None:
+    async def soft_delete_session(self, session_id: str, *, at: datetime | None = None) -> None:
         session = await self.get_session(session_id)
-        now = datetime.now(timezone.utc)
+        now = at or datetime.now(timezone.utc)
         session.deleted_at = now
         session.updated_at = now
-        for message in self._messages.get(session_id, []):
-            if message.deleted_at is None:
-                message.deleted_at = now
 
     async def add_message(
         self,

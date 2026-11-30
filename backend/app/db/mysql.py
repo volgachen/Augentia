@@ -939,8 +939,8 @@ class MySqlDatabase(IAgentDatabase):
             raise KeyError(f"Session '{session_id}' not found")
         return await self.get_session(session_id)
 
-    async def soft_delete_session(self, session_id: str) -> None:
-        now = datetime.now(timezone.utc)
+    async def soft_delete_session(self, session_id: str, *, at: datetime | None = None) -> None:
+        now = at or datetime.now(timezone.utc)
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 result = await cur.execute(
@@ -950,11 +950,6 @@ class MySqlDatabase(IAgentDatabase):
                 )
                 if result == 0:
                     raise KeyError(f"Session '{session_id}' not found")
-                await cur.execute(
-                    """UPDATE messages SET deleted_at = %s
-                       WHERE session_id = %s AND deleted_at IS NULL""",
-                    (now, session_id),
-                )
 
     # ---- Messages ----
 

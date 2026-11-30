@@ -14,7 +14,10 @@ old row's created_at, dated by metadata.edited_at. So the state at the
 snapshot can be rebuilt (as_of):
 
 - deleted after the snapshot (a later delete, rewrite or compression in the
-  source, or the source session deleted): live again, reason dropped;
+  source, or — for sessions deleted before soft_delete_session stopped
+  touching their rows — the source session deleted): live again, reason
+  dropped. Deleting a session now leaves its rows alone, so a deleted source
+  needs nothing here;
 - deleted before it: stays deleted. One exception: a row compressed under a
   summary that is not among the borrowed rows at all (written at or after
   the cutoff) would vanish with nothing standing in for it, so it is live;
