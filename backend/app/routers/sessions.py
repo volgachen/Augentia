@@ -390,6 +390,9 @@ class CloseBeforeRequest(BaseModel):
     # Sessions whose last activity (last_message_at, else created_at) is
     # strictly before this are closed. Must carry a timezone.
     before: datetime
+    # Only the fork-dispatch branches of this session (join_into_session_id);
+    # the session itself is never closed by this filter. Unset: all sessions.
+    join_into_session_id: str | None = None
     # Default true: report what would be closed and change nothing.
     dry_run: bool = True
 
@@ -431,6 +434,11 @@ async def close_sessions_before(
 ):
     """Close (soft-delete) every session whose last activity is before `before`.
 
+    With join_into_session_id, only that session's fork-dispatch branches
+    (the ones whose results join back into it); the session itself stays.
+    404 if it does not exist or is deleted, so a mistyped id is not mistaken
+    for "nothing to close".
+
     Each one goes through the same steps as DELETE /sessions/{id}: runner
     stopped, an unjoined branch joined, plugins told. Rows are kept, so
     branches that borrow from a closed session and joined results that
@@ -450,8 +458,16 @@ async def close_sessions_before(
     now = datetime.now(timezone.utc)
     if before > now:
         raise HTTPException(status_code=400, detail="before must not be in the future")
+    target = body.join_into_session_id
+    if target is not None:
+        try:
+            await db.get_session(target)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Session '{target}' not found")
 
-    sessions = [s for s in await db.list_session_summaries() if _last_activity(s) < before]
+    sessions = [s for s in await db.list_session_summaries()
+                if _last_activity(s) < before
+                and (target is None or s.join_into_session_id == target)]
     pending = await db.pending_joins()
     to_close: list[Session] = []
     skipped: dict[str, list[str]] = {}
@@ -464,6 +480,7 @@ async def close_sessions_before(
 
     result = {
         "before": before,
+        "join_into_session_id": target,
         "dry_run": body.dry_run,
         "matched": len(sessions),
         "closed": 0,
@@ -475,8 +492,8 @@ async def close_sessions_before(
         "failed": [],
     }
     if body.dry_run:
-        logger.info("close-before dry run before=%s matched=%d would_close=%d skipped=%s",
-                    before.isoformat(), len(sessions), len(to_close), result["skipped"])
+        logger.info("close-before dry run before=%s join_into=%s matched=%d would_close=%d skipped=%s",
+                    before.isoformat(), target, len(sessions), len(to_close), result["skipped"])
         return result
 
     # An unjoined branch is joined as it closes, which rehydrates its join
@@ -500,8 +517,8 @@ async def close_sessions_before(
         # websockets running on the same loop.
         await asyncio.sleep(0)
     result.update(closed=closed, deleted_at=stamp, failed=failed)
-    logger.warning("close-before before=%s closed=%d failed=%d skipped=%s deleted_at=%s",
-                   before.isoformat(), closed, len(failed), result["skipped"], stamp.isoformat())
+    logger.warning("close-before before=%s join_into=%s closed=%d failed=%d skipped=%s deleted_at=%s",
+                   before.isoformat(), target, closed, len(failed), result["skipped"], stamp.isoformat())
     return result
 
 

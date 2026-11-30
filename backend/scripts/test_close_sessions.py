@@ -26,6 +26,9 @@ Covers:
   - an unjoined branch older than the cut is joined as it closes
   - 400 for a time without a timezone or in the future
   - a second call finds nothing left to close
+  - join_into_session_id: only that source's fork branches (not the source,
+    not another source's branches, not a diverge branch of it, not unrelated
+    sessions); before = now closes all of them; 404 for an unknown or deleted id
 
 Run from backend/:  python scripts/test_close_sessions.py
 """
@@ -359,8 +362,92 @@ def test_http() -> None:
             again = r.json()
             check(again["matched"] == 1 and again["closed"] == 0,
                   "a third call finds nothing left to close")
+
+            test_join_into_filter(c, post, create, age)
     finally:
         cagent_module._make_model = original
+
+
+def test_join_into_filter(c, post, create, age) -> None:
+    """close-before with join_into_session_id: one source's fork branches only."""
+    section("HTTP: close-before — join_into_session_id")
+    from app.db.deps import get_db
+
+    db = get_db()
+
+    def joined(sid):
+        async def read():
+            return bool((await db.get_session(sid, include_deleted=True)).joined_message_id)
+        return c.portal.call(read)
+
+    def dispatch(source: str, n: int) -> list[str]:
+        r = post(f"/{source}/fork-dispatch", {"messages": [f"task {i}" for i in range(n)]})
+        assert r.status_code == 202, r.text
+        ids = [b["session_id"] for b in r.json()["branches"]]
+        for _ in range(250):
+            if all(joined(i) for i in ids):
+                break
+            c.portal.call(asyncio.sleep, 0.02)
+        return ids
+
+    mine = create("source A")
+    other = create("source B")
+    unrelated = create("unrelated, old")
+    mine_old = dispatch(mine, 2)
+    mine_new = dispatch(mine, 1)
+    other_old = dispatch(other, 1)
+    check(all(joined(i) for i in mine_old + mine_new + other_old), "(setup) every branch joined")
+    for s in (mine, other, unrelated, *mine_old, *other_old):
+        age(s, last=OLD, created=OLD)
+    # A diverge branch of the source: borrows from it but does not join into
+    # it, so the filter leaves it alone.
+    r = c.post(f"/api/v1/sessions/{mine}/messages",
+               json={"content": "a turn to diverge at"})
+    check(r.status_code == 202, "(setup) a turn on source A")
+    for _ in range(250):
+        rows = c.get(f"/api/v1/sessions/{mine}/messages").json()
+        if any(m["role"] == "agent" for m in rows if "joined_from" not in (m.get("metadata") or {})):
+            break
+        c.portal.call(asyncio.sleep, 0.02)
+    rows = c.get(f"/api/v1/sessions/{mine}/messages").json()
+    at = next(m["id"] for m in reversed(rows) if m["role"] == "user")
+    r = c.post(f"/api/v1/sessions/{mine}/messages/{at}/diverge", json={})
+    check(r.status_code == 201, "(setup) a diverge branch of source A")
+    diverged = r.json()["id"]
+    age(diverged, last=OLD, created=OLD)
+    age(mine, last=OLD, created=OLD)
+
+    r = post("/close-before", {"before": "2026-01-01T00:00:00+00:00",
+                               "join_into_session_id": "no-such-session"})
+    check(r.status_code == 404, "an unknown join_into_session_id -> 404")
+
+    r = post("/close-before", {"before": CUT.isoformat(), "join_into_session_id": mine})
+    dry = r.json()
+    check(r.status_code == 200 and dry["join_into_session_id"] == mine,
+          "dry run echoes join_into_session_id")
+    check(set(dry["sample"]) == set(mine_old) and dry["matched"] == 2,
+          f"only source A's old branches match ({dry['matched']})")
+
+    r = post("/close-before", {"before": CUT.isoformat(), "join_into_session_id": mine,
+                               "dry_run": False})
+    real = r.json()
+    check(real["closed"] == 2, f"closed source A's two old branches ({real['closed']})")
+    for s in mine_old:
+        check(c.get(f"/api/v1/sessions/{s}").status_code == 404, f"branch {s[:8]} is closed")
+    for s, label in ((mine, "source A itself"), (mine_new[0], "source A's recent branch"),
+                     (other, "source B"), (other_old[0], "source B's old branch"),
+                     (unrelated, "an unrelated old session"), (diverged, "a diverge branch of A")):
+        check(c.get(f"/api/v1/sessions/{s}").status_code == 200, f"{label} is kept")
+
+    r = post("/close-before", {"before": datetime.now(timezone.utc).isoformat(),
+                               "join_into_session_id": mine, "dry_run": False})
+    check(r.json()["closed"] == 1 and c.get(f"/api/v1/sessions/{mine_new[0]}").status_code == 404,
+          "before = now closes the rest of source A's branches")
+    check(c.get(f"/api/v1/sessions/{mine}").status_code == 200, "and source A still stays")
+
+    c.delete(f"/api/v1/sessions/{other}")
+    r = post("/close-before", {"before": CUT.isoformat(), "join_into_session_id": other})
+    check(r.status_code == 404, "a deleted join_into_session_id -> 404")
 
 
 def _registered(registry, sid: str) -> bool:
