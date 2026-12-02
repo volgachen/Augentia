@@ -238,6 +238,11 @@ export default function LiveConsole() {
   }
 
   const { session, events } = entry;
+  // Same rule as the dashboard's Active column: a live WebSocket to the stream.
+  const socket = entry.socket;
+  const socketLive =
+    socket != null &&
+    (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING);
   const branchSourceId = session.branched_from_session_id ?? "";
   const branchSourceTitle =
     sessions[branchSourceId]?.session.title?.trim() || `${branchSourceId.slice(0, 8)}…`;
@@ -530,7 +535,14 @@ export default function LiveConsole() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="min-w-0">
-          <h1 className="text-lg font-semibold text-white">
+          {/* m-0: index.css gives every h1 a 32px vertical margin. */}
+          <h1 className="m-0 flex items-center gap-2 text-lg font-semibold text-white">
+            <span
+              className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                socketLive ? "bg-green-400" : "bg-gray-600"
+              }`}
+              title={socketLive ? "Active：已连接后端事件流" : "已断开：收不到新消息了，刷新页面重连"}
+            />
             {session.title ?? "Live Console"}
           </h1>
           <p className="text-xs text-gray-500 font-mono select-all" title="会话 id">

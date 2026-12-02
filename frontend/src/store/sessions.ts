@@ -433,8 +433,17 @@ export const useStore = create<Store>((set, get) => {
     };
 
     socket.onclose = () => {
+      // Drop the dead socket from the store so the page re-renders and shows
+      // the session as disconnected (the dot by the title turns gray) even
+      // when the backend is unreachable and the refresh below fails. Only if
+      // it is still this socket: reloadAround closes one and attaches the next.
+      set((s) => {
+        const entry = s.sessions[sessionId];
+        if (!entry || entry.socket !== socket) return s;
+        return { sessions: { ...s.sessions, [sessionId]: { ...entry, socket: null } } };
+      });
       // Refresh session status from server on disconnect
-      get().refreshSession(sessionId);
+      get().refreshSession(sessionId).catch(() => {});
     };
 
     return socket;
