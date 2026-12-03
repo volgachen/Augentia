@@ -8,7 +8,7 @@ import { agentAcceptsImages } from "../api/types";
 import type { AgentTemplate } from "../api/types";
 import TaskListPanel from "../components/TaskListPanel";
 import SubAgentListPanel from "../components/SubAgentListPanel";
-import SessionListPanel from "../components/SessionListPanel";
+import SessionConfigPanel from "../components/SessionConfigPanel";
 import ToolConfirmPanel from "../components/ToolConfirmPanel";
 import ToolPermissionsPanel from "../components/ToolPermissionsPanel";
 import SessionPluginsPanel from "../components/SessionPluginsPanel";
@@ -61,7 +61,7 @@ export default function LiveConsole() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
   const [focusedItemIndex, setFocusedItemIndex] = useState<number | null>(null);
-  const [sidebarTab, setSidebarTab] = useState<"overview" | "permissions" | "plugins" | "systemPrompt" | "sessions">("overview");
+  const [sidebarTab, setSidebarTab] = useState<"overview" | "permissions" | "config" | "plugins" | "systemPrompt">("overview");
   const [showToolCalls, setShowToolCalls] = useState(true);
   const [showToolResults, setShowToolResults] = useState(true);
   const [deriving, setDeriving] = useState(false);
@@ -880,9 +880,9 @@ export default function LiveConsole() {
           <div className="shrink-0 flex gap-1 border-b border-gray-800 p-2">
             {[
               ["overview", "Overview"],
-              ["permissions", "Tools"],
+              ["permissions", "Permissions"],
+              ["config", "Config"],
               ["plugins", "Plugins"],
-              ["sessions", "Sessions"],
               ["systemPrompt", "System Prompt"],
             ].map(([key, label]) => (
               <button
@@ -958,16 +958,10 @@ export default function LiveConsole() {
                 </div>
               </div>
             )}
-            {sidebarTab === "sessions" && (
-              <SessionListPanel
-                sessions={Object.values(sessions)}
-                currentSessionId={session.id}
-                onOpen={(id) => navigate(`/console/${id}`)}
-              />
-            )}
             {sidebarTab === "permissions" && (
               <ToolPermissionsPanel session={session} />
             )}
+            {sidebarTab === "config" && <SessionConfigPanel key={session.id} session={session} />}
             {sidebarTab === "plugins" && <SessionPluginsPanel key={session.id} session={session} />}
             {sidebarTab === "systemPrompt" && (
               // Re-key on working_dir: changing it may rewrite the prompt.

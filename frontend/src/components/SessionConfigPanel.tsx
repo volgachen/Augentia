@@ -1,0 +1,510 @@
+// The Config tab of the console sidebar: this session's runtime settings.
+//
+// A session's config.json is the more specific scope: a key set here wins over
+// the same key on its agent template, and a key left out follows the agent
+// (app/core/session_runtime.py::_with_agent_keys). The backend validates the
+// file on save (app/core/session_config_validation.py) and a running session
+// picks the new values up on its next turn.
+//
+// This form covers the run-time keys only. tool_permissions keeps its own
+// editor (the Permissions tab) and plugins theirs (the Plugins tab); both live
+// in the same file, so saving here must send them back unchanged: the panel
+// keeps the whole config it read and only replaces the keys below.
+import { useEffect, useMemo, useState } from "react";
+import { api } from "../api/client";
+import type { Session } from "../api/types";
+
+type Draft = Record<string, string>;
+type Checks = { vision: boolean; sendTools: boolean };
+
+// Field specs: how a config value is shown as text and parsed back.
+interface Spec {
+  key: string;
+  label: string;
+  hint?: string;
+  // "int" / "int|null": number or empty (null); "text" / "text|null": string;
+  // "json": object rendered as pretty JSON.
+  kind: "int" | "int|null" | "text" | "text|null" | "json";
+  rows?: number;
+  group: string;
+}
+
+const SPECS: Spec[] = [
+  {
+    key: "turn_compression_instruction",
+    label: "Turn compression instruction",
+    hint: "一轮里工具调用达到下面的阈值后，用这段指令把这一轮压成一段摘要（替换 CAgent 的默认指令）。留空＝不设置，跟随 agent；agent 也没有则用默认。",
+    kind: "text|null",
+    rows: 4,
+    group: "Turn compression",
+  },
+  {
+    key: "turn_compression_tool_call_threshold",
+    label: "Tool calls per turn",
+    hint: "一轮内工具调用达到这个数就把这一轮压成摘要。留空＝不设置（跟随 agent，未设则不启用）。",
+    kind: "int|null",
+    group: "Turn compression",
+  },
+  {
+    key: "turn_compression_marker",
+    label: "Start marker",
+    hint: "只在这条压缩请求里插入的用户消息，标记从哪里开始总结。留空＝跟随 agent，agent 也没有则不插入。",
+    kind: "text|null",
+    group: "Turn compression",
+  },
+  {
+    key: "compression_turn_threshold",
+    label: "Whole-history: turn threshold",
+    hint: "累计完成的轮数达到这个值就压缩历史。留空＝跟随 agent。",
+    kind: "int|null",
+    group: "History compression",
+  },
+  {
+    key: "compression_token_threshold",
+    label: "Whole-history: token threshold",
+    hint: "上下文 token 数超过这个值就压缩历史。留空＝跟随 agent。",
+    kind: "int|null",
+    group: "History compression",
+  },
+  {
+    key: "compression_instruction",
+    label: "Whole-history instruction",
+    hint: "整段历史压缩（手动 Compress 与阈值触发）使用的指令。留空＝用 CAgent 默认。",
+    kind: "text|null",
+    rows: 3,
+    group: "History compression",
+  },
+  {
+    key: "compression_model",
+    label: "Summarizer model",
+    hint: "做摘要用的模型名，走 agent 的端点与 key。留空＝和 agent 用同一个模型。",
+    kind: "text|null",
+    group: "History compression",
+  },
+  {
+    key: "compression_api_format",
+    label: "Summarizer API format",
+    hint: "摘要模型用的接口格式。留空＝跟会话的接口格式一致。",
+    kind: "text|null",
+    group: "History compression",
+  },
+  {
+    key: "max_steps",
+    label: "Max steps per turn",
+    hint: "一轮里最多几次模型调用。留空＝跟随 agent。",
+    kind: "int",
+    group: "Limits",
+  },
+  {
+    key: "step_reminder_at",
+    label: "Step reminder at",
+    hint: "第几次模型调用起，给最后一个工具结果追加提醒。留空＝不启用。",
+    kind: "int|null",
+    group: "Limits",
+  },
+  {
+    key: "step_reminder",
+    label: "Step reminder text",
+    hint: "上面那条提醒的文字。留空＝用 CAgent 默认。",
+    kind: "text|null",
+    rows: 2,
+    group: "Limits",
+  },
+  {
+    key: "tool_limit_at",
+    label: "Tool limit at",
+    hint: "第几次模型调用起不再执行工具，只把下面的话返回给模型。留空＝不限制。",
+    kind: "int|null",
+    group: "Limits",
+  },
+  {
+    key: "tool_limit_message",
+    label: "Tool limit message",
+    hint: "达到工具上限后返回给模型的话，提示它收尾。留空＝用 CAgent 默认。",
+    kind: "text|null",
+    rows: 2,
+    group: "Limits",
+  },
+  {
+    key: "image_detail",
+    label: "Image detail",
+    hint: "送给模型前把图片降到的细节级别。留空＝不覆盖。",
+    kind: "text|null",
+    group: "Images",
+  },
+  {
+    key: "tool_image_limit",
+    label: "Tool images kept per turn",
+    hint: "工具返回的图片每轮最多重发几张（0 表示都不重发）。留空＝默认。",
+    kind: "int|null",
+    group: "Images",
+  },
+  {
+    key: "tool_image_mode",
+    label: "Tool image placement",
+    hint: "inline＝放在工具结果里；user_message＝改写进一条用户消息。留空＝inline。",
+    kind: "text|null",
+    group: "Images",
+  },
+  {
+    key: "model_params",
+    label: "Model params",
+    hint: "原样并入每次模型请求（temperature、max_tokens、extra_body…）。留空＝跟随 agent。",
+    kind: "json",
+    rows: 4,
+    group: "Model",
+  },
+  {
+    key: "compression_model_params",
+    label: "Summarizer params",
+    hint: "摘要请求专用的参数，整个替换上面的 model_params。留空＝跟随 agent。",
+    kind: "json",
+    rows: 4,
+    group: "Model",
+  },
+];
+
+const GROUPS = [...new Set(SPECS.map((s) => s.group))];
+
+// Config keys that belong to the Permissions / Plugins tabs; shown read-only.
+const MANAGED_ELSEWHERE = ["tool_permissions", "tool_approvals", "plugins"];
+
+// Turn "<status> {json body}" from request() into one line per problem.
+function explainSaveError(message: string): string[] {
+  const brace = message.indexOf("{");
+  if (brace === -1) return [message];
+  try {
+    const body = JSON.parse(message.slice(brace)) as {
+      detail?: string | { message?: string; errors?: string[] };
+    };
+    const detail = body.detail;
+    if (typeof detail === "string") return [detail];
+    if (detail && Array.isArray(detail.errors) && detail.errors.length) return detail.errors;
+    if (detail && detail.message) return [detail.message];
+  } catch {
+    // not JSON — show it as it came
+  }
+  return [message];
+}
+
+function toText(spec: Spec, value: unknown): string {  if (value === undefined || value === null) return "";
+  if (spec.kind === "json") return JSON.stringify(value, null, 2);
+  return String(value);
+}
+
+function fromText(spec: Spec, text: string): { value?: unknown; error?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    // Empty always means "this session does not set it".
+    return spec.kind === "text" || spec.kind === "json" ? { value: undefined } : { value: null };
+  }
+  if (spec.kind === "int" || spec.kind === "int|null") {
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < 0) return { error: `${spec.label} 需要非负整数` };
+    return { value: n };
+  }
+  if (spec.kind === "json") {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { error: `${spec.label} 需要 JSON 对象` };
+      }
+      return { value: parsed };
+    } catch (e) {
+      return { error: `${spec.label} JSON 格式错误：${(e as Error).message}` };
+    }
+  }
+  return { value: text };
+}
+
+export default function SessionConfigPanel({ session }: { session: Session }) {
+  const [stored, setStored] = useState<Record<string, unknown> | null>(null);
+  // The agent template's config: what a key left empty here falls back to.
+  const [agentConfig, setAgentConfig] = useState<Record<string, unknown>>({});
+  const [draft, setDraft] = useState<Draft>({});
+  const [checks, setChecks] = useState<Checks>({ vision: false, sendTools: false });
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [errors, setErrors] = useState<string[]>([]);
+  const [saved, setSaved] = useState(false);
+
+  // The panel is keyed on the session id (LiveConsole), so a new session
+  // mounts a fresh one with loading=true; no reset is needed here.
+  useEffect(() => {
+    let cancelled = false;
+    api.agents
+      .get(session.agent_id)
+      .then((agent) => !cancelled && setAgentConfig((agent.config ?? {}) as Record<string, unknown>))
+      .catch(() => {
+        // Without it the fields just show "（跟随 agent）" with no value.
+      });
+    api.sessions
+      .config(session.id)
+      .then((config) => {
+        if (cancelled) return;
+        setStored(config);
+        setDraft(Object.fromEntries(SPECS.map((s) => [s.key, toText(s, config[s.key])])));
+        setChecks({
+          vision: config.vision === true,
+          sendTools: config.compression_send_tools === true,
+        });
+      })
+      .catch((e) => !cancelled && setErrors([(e as Error).message]))
+      .finally(() => !cancelled && setLoading(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [session.id, session.agent_id]);
+
+  const elsewhere = useMemo(
+    () => MANAGED_ELSEWHERE.filter((k) => stored != null && k in stored),
+    [stored],
+  );
+
+  const save = async () => {
+    if (stored == null) return;
+    const problems: string[] = [];
+    const next: Record<string, unknown> = { ...stored };
+    for (const spec of SPECS) {
+      const result = fromText(spec, draft[spec.key] ?? "");
+      if (result.error) {
+        problems.push(result.error);
+        continue;
+      }
+      if (result.value === undefined) delete next[spec.key];
+      else next[spec.key] = result.value;
+    }
+    if (problems.length) {
+      setErrors(problems);
+      return;
+    }
+    // The two checkboxes: on writes true, off clears the key (agent's value).
+    if (checks.vision) next.vision = true;
+    else delete next.vision;
+    if (checks.sendTools) next.compression_send_tools = true;
+    else delete next.compression_send_tools;
+
+    setSaving(true);
+    setErrors([]);
+    setSaved(false);
+    try {
+      const updated = await api.sessions.updateConfig(session.id, next);
+      setStored(updated);
+      setDraft(Object.fromEntries(SPECS.map((s) => [s.key, toText(s, updated[s.key])])));
+      setChecks({
+        vision: updated.vision === true,
+        sendTools: updated.compression_send_tools === true,
+      });
+      setSaved(true);
+    } catch (e) {
+      // request() throws "<status> <body>"; the backend lists every bad key at
+      // once in detail.errors.
+      setErrors(explainSaveError((e as Error).message));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="flex-1 flex flex-col min-h-0">
+      <div className="shrink-0 flex items-center justify-between px-2 pb-1.5">
+        <h2 className="text-xs font-semibold uppercase tracking-wide text-gray-400">Config</h2>
+        <span className="text-[10px] text-gray-500 font-mono truncate max-w-[9rem]" title={session.id}>
+          {session.id.slice(0, 8)}…
+        </span>
+      </div>
+
+      <p className="shrink-0 px-2 pb-2 text-[11px] leading-4 text-gray-500">
+        只影响这个会话，agent 模板不变。这里设的值优先于 agent 上同名的键；留空＝不设置，跟随
+        agent。保存后下一轮生效。
+      </p>
+
+      {loading ? (
+        <p className="px-2 text-xs text-gray-600">Loading session config…</p>
+      ) : (
+        <>
+          <div className="flex-1 min-h-0 overflow-y-auto px-2 flex flex-col gap-3 pb-2">
+            {GROUPS.map((group) => (
+              <div key={group} className="flex flex-col gap-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">
+                  {group}
+                </div>
+                {group === "Images" && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-gray-300">
+                    <input
+                      type="checkbox"
+                      checked={checks.vision}
+                      onChange={(e) => {
+                        setChecks((c) => ({ ...c, vision: e.target.checked }));
+                        setSaved(false);
+                      }}
+                    />
+                    Accept image input (model must support vision)
+                  </label>
+                )}
+                {group === "History compression" && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-gray-300">
+                    <input
+                      type="checkbox"
+                      checked={checks.sendTools}
+                      onChange={(e) => {
+                        setChecks((c) => ({ ...c, sendTools: e.target.checked }));
+                        setSaved(false);
+                      }}
+                    />
+                    Send tools to the summarizer (tool_choice=&quot;none&quot;)
+                  </label>
+                )}
+                {SPECS.filter((s) => s.group === group).map((spec) => (
+                  <div key={spec.key} className="flex flex-col gap-1">
+                    <span className="text-[11px] text-gray-300">{spec.label}</span>
+                    {spec.kind === "json" ? (
+                      <textarea
+                        value={draft[spec.key] ?? ""}
+                        rows={spec.rows}
+                        spellCheck={false}
+                        onChange={(e) => {
+                          setDraft((d) => ({ ...d, [spec.key]: e.target.value }));
+                          setSaved(false);
+                        }}
+                        placeholder="（跟随 agent）"
+                        className="w-full resize-y rounded border border-gray-700 bg-gray-950 px-1.5 py-1 font-mono text-[11px] leading-4 text-gray-200 outline-none focus:border-indigo-500 placeholder:text-gray-600"
+                      />
+                    ) : spec.kind === "text" || spec.kind === "text|null" ? (
+                      <textarea
+                        value={draft[spec.key] ?? ""}
+                        rows={spec.rows ?? 1}
+                        spellCheck={false}
+                        onChange={(e) => {
+                          setDraft((d) => ({ ...d, [spec.key]: e.target.value }));
+                          setSaved(false);
+                        }}
+                        placeholder="（跟随 agent）"
+                        className="w-full resize-y rounded border border-gray-700 bg-gray-950 px-1.5 py-1 text-[11px] leading-4 text-gray-200 outline-none focus:border-indigo-500 placeholder:text-gray-600"
+                      />
+                    ) : (
+                      <input
+                        value={draft[spec.key] ?? ""}
+                        inputMode="numeric"
+                        onChange={(e) => {
+                          setDraft((d) => ({ ...d, [spec.key]: e.target.value }));
+                          setSaved(false);
+                        }}
+                        placeholder="（跟随 agent）"
+                        className="w-full rounded border border-gray-700 bg-gray-950 px-1.5 py-1 font-mono text-[11px] text-gray-200 outline-none focus:border-indigo-500 placeholder:text-gray-600"
+                      />
+                    )}
+                    <AgentFallback
+                      spec={spec}
+                      agentValue={agentConfig[spec.key]}
+                      empty={!(draft[spec.key] ?? "").trim()}
+                      onCopy={() => {
+                        setDraft((d) => ({ ...d, [spec.key]: toText(spec, agentConfig[spec.key]) }));
+                        setSaved(false);
+                      }}
+                    />
+                    {spec.hint && (
+                      <span className="text-[10px] leading-3.5 text-gray-500">{spec.hint}</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ))}
+
+            {elsewhere.length > 0 && (
+              <div className="border-t border-gray-800 pt-2 text-[10px] leading-4 text-gray-500">
+                这个文件里还有 {elsewhere.join("、")}，原样保留；它们各自在{" "}
+                {elsewhere.includes("plugins") ? "Plugins" : ""}
+                {elsewhere.includes("plugins") &&
+                (elsewhere.includes("tool_permissions") || elsewhere.includes("tool_approvals"))
+                  ? " 和 "
+                  : ""}
+                {elsewhere.some((k) => k !== "plugins") ? "Permissions" : ""} 页签里改。
+              </div>
+            )}
+          </div>
+
+          <div className="shrink-0 px-2 pt-2 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (stored == null) return;
+                setDraft(Object.fromEntries(SPECS.map((s) => [s.key, toText(s, stored[s.key])])));
+                setChecks({
+                  vision: stored.vision === true,
+                  sendTools: stored.compression_send_tools === true,
+                });
+                setErrors([]);
+                setSaved(false);
+              }}
+              disabled={saving}
+              className="rounded border border-gray-700 bg-gray-900 px-2.5 py-1 text-xs text-gray-300 hover:border-gray-500 disabled:opacity-50"
+            >
+              Reset
+            </button>
+            <button
+              type="button"
+              onClick={save}
+              disabled={saving || stored == null}
+              className="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving ? "Saving…" : "Save"}
+            </button>
+          </div>
+
+          {errors.length > 0 && (
+            <div className="shrink-0 mx-2 mb-2 mt-1 rounded border border-red-800 bg-red-950/50 px-2 py-1.5 text-[11px] leading-4 text-red-200">
+              {errors.map((e) => (
+                <div key={e} className="break-words">{e}</div>
+              ))}
+            </div>
+          )}
+          {saved && errors.length === 0 && (
+            <div className="shrink-0 mx-2 mb-2 mt-1 rounded border border-green-800 bg-green-950/40 px-2 py-1.5 text-[11px] text-green-200">
+              Saved; the next turn uses it.
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+// Under a field: the agent's value it falls back to while left empty, and a
+// button to copy that value in as a starting point for this session's own.
+function AgentFallback({
+  spec,
+  agentValue,
+  empty,
+  onCopy,
+}: {
+  spec: Spec;
+  agentValue: unknown;
+  empty: boolean;
+  onCopy: () => void;
+}) {
+  if (agentValue === undefined || agentValue === null) return null;
+  const text = toText(spec, agentValue);
+  const preview = text.length > 80 ? `${text.slice(0, 80)}…` : text;
+  return (
+    <div
+      className={`flex items-start gap-1.5 text-[10px] leading-3.5 ${
+        empty ? "text-sky-300/80" : "text-gray-600 line-through"
+      }`}
+      title={empty ? text : "这个会话已经自己设了值，agent 的值不生效"}
+    >
+      <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">
+        agent：{preview}
+      </span>
+      {empty && (
+        <button
+          type="button"
+          onClick={onCopy}
+          className="shrink-0 rounded border border-gray-700 px-1 text-[10px] text-gray-300 no-underline hover:border-gray-500"
+        >
+          复制来改
+        </button>
+      )}
+    </div>
+  );
+}

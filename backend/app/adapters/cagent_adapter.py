@@ -437,8 +437,12 @@ class CAgentAdapter(BaseAgentAdapter):
         self._call_info: dict[str, dict] = {}
         self._context_tokens = 0
         self._alive = False
-        # Agent-level image settings, snapshotted at construction: reload_config
-        # only carries the per-session config file, which doesn't hold them.
+        # Image settings from the config bag (agent-level plus whatever the
+        # session's config.json sets); reload_config re-reads them.
+        self._apply_image_config()
+
+    def _apply_image_config(self) -> None:
+        """Read the image keys from self._config (validating them)."""
         cfg = self._config
         self._vision = bool(cfg.get("vision"))
         detail = cfg.get("image_detail")
@@ -451,6 +455,38 @@ class CAgentAdapter(BaseAgentAdapter):
         if mode not in ("inline", "user_message"):
             raise ValueError("config.tool_image_mode must be 'inline' or 'user_message'")
         self._tool_image_mode = mode
+
+    def _build_agent_cls(self) -> type:
+        """The per-session BaseAgent subclass, from the current self._config.
+
+        Called once in start() and again by reload_config: max_steps, the
+        compression thresholds and the instruction texts are class attributes
+        CAgent reads at the start of run_turn, so rebuilding the class is what
+        makes a config edit take effect on the next turn.
+        """
+        return make_agent_class(
+            self,
+            name="Augentia Agent",
+            system_prompt=self._system_prompt or "",
+            max_steps=int(self._config.get("max_steps", _DEFAULT_MAX_STEPS)),
+            compression_token_threshold=self._config.get("compression_token_threshold"),
+            compression_turn_threshold=self._config.get("compression_turn_threshold"),
+            turn_compression_tool_call_threshold=self._config.get(
+                "turn_compression_tool_call_threshold"),
+            turn_compression_instruction=self._config.get("turn_compression_instruction"),
+            turn_compression_marker=self._config.get("turn_compression_marker"),
+            compression_instruction=self._config.get("compression_instruction"),
+            compression_send_tools=self._config.get("compression_send_tools"),
+            tool_image_limit=self._tool_image_limit,
+            step_reminder_at=self._config.get("step_reminder_at"),
+            step_reminder=self._config.get("step_reminder"),
+            tool_limit_at=self._config.get("tool_limit_at"),
+            tool_limit_message=self._config.get("tool_limit_message"),
+            # Always set: with None CAgent would summarize through the hooked
+            # agent model. (Same callable as before hooks existed otherwise.)
+            compression_model=self._compression_model,
+            borrowed_ids=lambda: self._store.borrowed_ids if self._store is not None else set(),
+        )
 
     # ---- properties used by the generated agent class ----
 
@@ -520,29 +556,7 @@ class CAgentAdapter(BaseAgentAdapter):
                 record_response=False)
         else:
             self._compression_model = base_model
-        self._agent_cls = make_agent_class(
-            self,
-            name="Augentia Agent",
-            system_prompt=system_prompt,
-            max_steps=int(self._config.get("max_steps", _DEFAULT_MAX_STEPS)),
-            compression_token_threshold=self._config.get("compression_token_threshold"),
-            compression_turn_threshold=self._config.get("compression_turn_threshold"),
-            turn_compression_tool_call_threshold=self._config.get(
-                "turn_compression_tool_call_threshold"),
-            turn_compression_instruction=self._config.get("turn_compression_instruction"),
-            turn_compression_marker=self._config.get("turn_compression_marker"),
-            compression_instruction=self._config.get("compression_instruction"),
-            compression_send_tools=self._config.get("compression_send_tools"),
-            tool_image_limit=self._tool_image_limit,
-            step_reminder_at=self._config.get("step_reminder_at"),
-            step_reminder=self._config.get("step_reminder"),
-            tool_limit_at=self._config.get("tool_limit_at"),
-            tool_limit_message=self._config.get("tool_limit_message"),
-            # Always set: with None CAgent would summarize through the hooked
-            # agent model. (Same callable as before hooks existed otherwise.)
-            compression_model=self._compression_model,
-            borrowed_ids=lambda: self._store.borrowed_ids if self._store is not None else set(),
-        )
+        self._agent_cls = self._build_agent_cls()
         self._alive = True
         logger.info(
             "started cagent engine model=%s api_format=%s compression_model=%s "
@@ -748,8 +762,14 @@ class CAgentAdapter(BaseAgentAdapter):
             tool.name: self._approval_overrides.get(tool.name, tool.requires_approval)
             for tool in self._tools
         }
-        # max_steps / compression thresholds are bound into the generated agent
-        # class at start(); changing them takes effect on the next session.
+        # Run-time keys (max_steps, the compression thresholds, the instruction
+        # texts, image settings) are read into the generated agent class and
+        # into _apply_image_config; rebuilding here makes them take effect on
+        # the next turn. The model and summarizer model are not rebuilt: those
+        # are fixed at start (the routers restart the runner for model changes).
+        self._apply_image_config()
+        if self._alive:
+            self._agent_cls = self._build_agent_cls()
         logger.info("reloaded session config tools=%s", list(self._requires_approval))
 
     async def stop(self) -> None:

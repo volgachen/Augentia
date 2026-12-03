@@ -32,6 +32,7 @@ from app.core.workspace import (
     worktree_root,
 )
 from app.adapters.tools.permissions import explain_tool_permission, validate_tool_permissions_config
+from app.core.session_config_validation import SessionConfigError, check_session_config
 from app.core.attachments import AttachmentError, normalize_turn_images
 from app.adapters.model_params import validate_api_format, validate_model_params
 from app.adapters.cagent_agent import validate_turn_overrides
@@ -849,9 +850,10 @@ async def _save_session_config(
 ) -> dict:
     """Validate, write and hot-apply a whole session config; returns it masked."""
     try:
-        validate_tool_permissions_config(config.get("tool_permissions"))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        check_session_config(config)
+    except SessionConfigError as e:
+        # Every problem at once, so one save fixes them all.
+        raise HTTPException(status_code=400, detail={"message": "invalid session config", "errors": e.errors})
     config = dict(config)
     if "plugins" in config:
         try:

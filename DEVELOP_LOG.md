@@ -1,5 +1,9 @@
 # 2026-12-02
 
+- **会话级配置优先于 agent**：建 runner 时 `session_runtime._with_agent_keys` 原本是 agent 的 config 覆盖会话 config 里的同名键，与"越具体越优先"相反，也和工具审批的行为不一致。现在改为会话设了某个键就用会话的，没设才回落到 agent。涉及 `max_steps`、各压缩阈值、`turn_compression_instruction` 等 20 个运行时键；工具审批、`tool_permissions`、插件设置本来就走会话级，不受影响。本机 2113 个会话配置里没有会话设过这些键，现有会话行为不变。
+- **会话 config 校验**：新增 `backend/app/core/session_config_validation.py`，`PUT /sessions/{id}/config` 保存前校验全部运行时键（整数范围、非空字符串、枚举、`model_params` 的保留键等），一次 400 列出所有问题，不用反复试。不认识的键照旧放行，插件自己的数据还在同一个文件里。
+- **运行中的会话即时用上新配置**：`CAgentAdapter.reload_config` 此前只更新工具审批，注释里写着"阈值改了要等下次会话"。现在会重新生成 agent 类并重读图片设置，`max_steps`、压缩阈值、指令文本等在下一轮就生效。模型与摘要模型仍只在 `start()` 时定，改模型走 `/sessions/{id}/model` 重建 runner。
+- **会话页新增 Config 页签**：结构化表单编辑上述运行时键（按 Turn compression / History compression / Limits / Images / Model 分组）；每个字段下方显示 agent 上的同名值，留空即跟随 agent，可一键"复制来改"；`tool_permissions` 和插件仍各自在 Permissions / Plugins 页签里改，保存时原样带回。原 Tools 页签改名为 Permissions，因为它编辑的是工具权限而非工具集合；Sessions 页签删除，它列的是本标签页连着的会话，与右上角 Active sessions 菜单重复，`SessionListPanel.tsx` 一并删除。测试：`backend/scripts/test_session_config_runtime.py`（优先级、校验、HTTP 400 的逐条错误、reload 后新阈值真的进了 agent 类）。
 - **会话页标题旁显示连接状态**：Live Console 标题左边加了一个圆点，绿色表示本页与后端事件流（WebSocket）的连接还在，灰色表示已断开，提示需要刷新页面重连。判定沿用会话列表 Active 列的规则（`socket` 为 OPEN 或 CONNECTING）。此前连接断开后 store 里仍留着已关闭的 socket，页面不会重新渲染；现在 `onclose` 时先把 socket 置空（仅当它仍是当前这条，避免误清改工作目录、改模型等操作重连后的新 socket），再向后端刷新会话状态，后端不可达时圆点也会变灰。局限：只有浏览器察觉到连接关闭才会变灰；休眠唤醒或中间设备静默丢弃连接时，在没有心跳的情况下可能很久才察觉。
 - **会话页标题与 id 之间的空白**：`index.css` 给所有 `h1` 设了 `margin: 32px 0`，标题下方因此多出 32px，id 看起来离名字很远。标题加上 `m-0` 修正。
 

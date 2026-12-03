@@ -29,10 +29,16 @@ async def ensure_system_prompt_snapshot(
 
 
 def _with_agent_keys(session_config: dict, agent: AgentTemplate, keys) -> dict:
-    """Session config plus the given agent-level config keys (agent wins)."""
+    """Session config plus the given agent-level config keys it does not set.
+
+    The session is the more specific scope, so a key it sets wins over the
+    agent template's: setting one in a session's config.json (the Config tab)
+    overrides the agent for that session. Keys the session leaves out come
+    from the agent.
+    """
     config = dict(session_config)
     for key in keys:
-        if key in (agent.config or {}):
+        if key not in config and key in (agent.config or {}):
             config[key] = agent.config[key]
     return config
 
