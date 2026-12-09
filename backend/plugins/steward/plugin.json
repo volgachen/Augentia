@@ -1,0 +1,56 @@
+{
+  "id": "steward",
+  "name": "Steward",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "Let one agent watch and steer other sessions over HTTP: read any session's turns, text outputs and tool calls, and send it messages. Works across several Augentia backends (base_urls).",
+  "author": "augentia",
+  "entry": "plugin:StewardPlugin",
+  "config": {
+    "global": {
+      "type": "object",
+      "properties": {
+        "endpoints": {
+          "type": "array",
+          "title": "Endpoints",
+          "description": "Augentia backends this plugin can reach. Use the endpoint name as the tools' `endpoint` argument. Leave empty to use this backend at GATEWAY_URL (or http://localhost:12598).",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {"type": "string", "title": "Name"},
+              "base_url": {"type": "string", "title": "Base URL"},
+              "token": {
+                "type": "string",
+                "title": "Token",
+                "x-secret": true,
+                "description": "Bearer token, when that backend runs with AUGENTIA_AUTH_ENABLED. Prefer AUGENTIA_STEWARD_TOKEN_<NAME> in the environment instead of storing it here."
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "default_endpoint": {
+          "type": "string",
+          "title": "Default endpoint",
+          "description": "Endpoint name used when a tool call names none. Defaults to the first one."
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "title": "Timeout (seconds)",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 120
+        }
+      },
+      "additionalProperties": false
+    },
+    "session": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "session": {
+    "default_enabled": false
+  }
+}

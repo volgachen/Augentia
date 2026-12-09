@@ -104,9 +104,22 @@ async def main() -> int:
         else:
             fail(f"no-parent fallback wrong: branch={b3!r}"); failures += 1
 
+        # ---- schema ----
+        section("schema")
+        props = tool.parameters_schema()["properties"]
+        if "working_dir" in props:
+            ok("schema exposes working_dir")
+        else:
+            fail(f"working_dir missing from schema: {sorted(props)}"); failures += 1
+        if "reported back" not in tool.description and "POST its results" not in tool.description:
+            ok("description does not promise automatic result reporting")
+        else:
+            fail("description still claims results are POSTed back automatically"); failures += 1
+
         # ---- execute end-to-end (httpx -> in-process app) ----
         section("execute end-to-end (worktree spawn through the router)")
         failures += await _execute_e2e(tool, td)
+        failures += await _working_dir_e2e(tool, td)
 
     if failures:
         print(f"\n{failures} CHECK(S) FAILED")
@@ -198,6 +211,123 @@ async def _execute_e2e(tool: SubagentTool, td: Path) -> int:
         sa.httpx.AsyncClient = real_client  # type: ignore[assignment]
 
     return failures
+
+
+async def _working_dir_e2e(tool: SubagentTool, td: Path) -> int:
+    """working_dir: explicit dir wins, worktree bases off it, inherit still works."""
+    transport = httpx.ASGITransport(app=app)
+    real_client = httpx.AsyncClient
+
+    def patched(*args, **kwargs):
+        kwargs.pop("timeout", None)
+        return real_client(transport=transport, base_url="http://test", **kwargs)
+
+    section("working_dir: explicit directory")
+    failures = 0
+    parent_repo = td / "wd_parent"
+    _make_repo(parent_repo)
+    other = td / "elsewhere"
+    other.mkdir()
+    (other / "marker.txt").write_text("here", encoding="utf-8")
+    other_git = td / "elsewhere_git"
+    _make_repo(other_git)
+
+    import app.adapters.tools.subagent as sa
+    try:
+        sa.httpx.AsyncClient = patched  # type: ignore[assignment]
+        async with real_client(transport=transport, base_url="http://test") as c:
+            agent_id = await _ensure_agent(c)
+            r = await c.post("/api/v1/sessions", json={
+                "agent_id": agent_id, "source_dir": str(parent_repo)})
+            assert r.status_code == 201, (r.status_code, r.text)
+            parent_id = r.json()["id"]
+
+            # 1) explicit working_dir, no isolation -> that exact directory
+            tool.session_id = parent_id
+            tool.working_dir = str(parent_repo)
+            out = await tool.execute(agent_id=agent_id, task="t1",
+                                     description="explicit", working_dir=str(other))
+            child_id = _child_id(out)
+            if child_id:
+                child = (await c.get(f"/api/v1/sessions/{child_id}")).json()
+                if Path(child["working_dir"]) == other.resolve():
+                    ok("explicit working_dir is used as-is")
+                else:
+                    fail(f"working_dir={child['working_dir']!r}, wanted {other}"); failures += 1
+            else:
+                fail(f"no child id in: {out}"); failures += 1
+
+            # 2) relative working_dir resolves against the caller's dir
+            tool.working_dir = str(td)
+            out = await tool.execute(agent_id=agent_id, task="t2",
+                                     description="relative", working_dir="elsewhere")
+            child_id = _child_id(out)
+            if child_id:
+                child = (await c.get(f"/api/v1/sessions/{child_id}")).json()
+                if Path(child["working_dir"]) == other.resolve():
+                    ok("relative working_dir resolves against the caller's dir")
+                else:
+                    fail(f"relative resolved to {child['working_dir']!r}"); failures += 1
+            else:
+                fail(f"no child id in: {out}"); failures += 1
+
+            # 3) worktree bases off the explicit dir, not the parent's
+            tool.working_dir = str(parent_repo)
+            out = await tool.execute(agent_id=agent_id, task="t3", description="wt",
+                                     isolation="worktree", working_dir=str(other_git))
+            child_id = _child_id(out)
+            if child_id:
+                child = (await c.get(f"/api/v1/sessions/{child_id}")).json()
+                wd = Path(child["working_dir"])
+                if wd.resolve() != other_git.resolve() and (wd / "README.md").exists():
+                    ok("worktree is based on the explicit working_dir")
+                else:
+                    fail(f"worktree wd={wd} (wanted a new dir off {other_git})"); failures += 1
+                if (wd / ".git").exists():
+                    try:
+                        _git(other_git, "worktree", "remove", "--force", str(wd))
+                    except subprocess.CalledProcessError:
+                        pass
+            else:
+                fail(f"no child id in: {out}"); failures += 1
+
+            # 4) a missing directory is refused before any session is created
+            before = len((await c.get("/api/v1/sessions")).json())
+            out = await tool.execute(agent_id=agent_id, task="t4",
+                                     working_dir=str(td / "does-not-exist"))
+            after = len((await c.get("/api/v1/sessions")).json())
+            if out.startswith("Error:") and "does not exist" in out:
+                ok(f"missing working_dir refused: {out.splitlines()[0][:60]}")
+            else:
+                fail(f"missing working_dir not refused: {out[:120]}"); failures += 1
+            if before == after:
+                ok("no session was created for the refused call")
+            else:
+                fail(f"a session leaked: {before} -> {after}"); failures += 1
+
+            # 5) omitting working_dir still inherits the caller's directory
+            tool.working_dir = str(parent_repo)
+            out = await tool.execute(agent_id=agent_id, task="t5", description="inherit")
+            child_id = _child_id(out)
+            if child_id:
+                child = (await c.get(f"/api/v1/sessions/{child_id}")).json()
+                if Path(child["working_dir"]) == parent_repo.resolve():
+                    ok("omitted working_dir still inherits the caller's")
+                else:
+                    fail(f"inherit gave {child['working_dir']!r}"); failures += 1
+            else:
+                fail(f"no child id in: {out}"); failures += 1
+    finally:
+        sa.httpx.AsyncClient = real_client  # type: ignore[assignment]
+
+    return failures
+
+
+def _child_id(result: str) -> str | None:
+    for line in result.splitlines():
+        if "session_id:" in line:
+            return line.split("session_id:")[1].strip()
+    return None
 
 
 if __name__ == "__main__":

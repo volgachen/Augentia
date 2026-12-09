@@ -1658,6 +1658,66 @@ async def compress_session(
     return result
 
 
+class InterruptRequest(BaseModel):
+    # true (default): also drop turns that are queued but not running yet, so
+    # the session is idle when this returns. false: only the running turn,
+    # exactly what a WS {"cancel": true} frame does.
+    drop_queued: bool = True
+
+
+@router.post("/{session_id}/interrupt", status_code=200)
+async def interrupt_session(
+    session_id: str,
+    body: InterruptRequest | None = None,
+    db: IAgentDatabase = Depends(get_db),
+    registry: AdapterRegistry = Depends(get_registry),
+):
+    """Stop what this session is doing, for callers without a WS connection.
+
+    The console cancels over the stream socket ({"cancel": true}), but a
+    plugin or an external agent has no socket: the WS authenticates with the
+    session cookie only, so the internal bearer token does not open one. This
+    is the same stop as one HTTP call.
+
+    Body (all optional): {"drop_queued": true} also drops queued turns.
+    Returns {"cancelled", "dropped", "status"}.
+
+    Only looks at the live runner and never rehydrates one: rebuilding a
+    stopped session's runner to stop it would be absurd, and rehydrating has
+    the side effect of resetting a stale RUNNING/Waiting status.
+    """
+    drop_queued = True if body is None else body.drop_queued
+    try:
+        session = await db.get_session(session_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    try:
+        runner = registry.get(session_id)
+    except KeyError:
+        # Nothing of this session is running in this process (idle, or a
+        # backend restart already discarded its work). Report the stored
+        # state instead of pretending to have stopped something.
+        return {"cancelled": False, "dropped": 0, "status": session.status.value,
+                "detail": "no live runner: nothing was running in this process"}
+
+    result = await runner.interrupt() if drop_queued else await _cancel_running(runner, db, session_id)
+    _announce_state(registry, session_id)
+    logger.info("HTTP interrupt session=%s drop_queued=%s result=%s",
+                session_id, drop_queued, result)
+    return result
+
+
+async def _cancel_running(runner, db: IAgentDatabase, session_id: str) -> dict:
+    """The narrow stop: cancel the running turn only, leave the queue alone."""
+    was_running = runner.has_turn
+    await runner.cancel_turn()
+    try:
+        status = (await db.get_session(session_id)).status.value
+    except Exception:
+        status = "?"
+    return {"cancelled": was_running, "dropped": 0, "status": status}
+
+
 @router.post("/{session_id}/messages", status_code=202)
 async def post_message(
     session_id: str,
