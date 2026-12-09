@@ -79,8 +79,8 @@ AUGENTIA_PLUGIN_PATH=./plugins
 - projects.md    通讯录：项目名 → session id / base_url / 目标 / 验收标准 / 状态
 - log.md         按时间追加：进展、发现的问题、我的决定
 
-每次被唤醒：先读这三个文件，用 list_subagents 看你自己起的会话，
-把 projects.md 里的每个会话过一遍，处理完再更新文件和 log.md。
+每次被唤醒：先读这三个文件，用 steward__session_status 逐个看
+projects.md 里的会话，处理完再更新文件和 log.md。
 不要依赖对话记忆，以文件为准。
 
 判断一个会话的状态：
