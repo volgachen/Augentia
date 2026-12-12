@@ -25,6 +25,7 @@ from app.core.session_config_validation import (  # noqa: E402
     SessionConfigError,
     check_session_config,
 )
+from app.core.session_config import ensure_session_config  # noqa: E402
 from app.core.session_runtime import _with_agent_keys  # noqa: E402
 from app.models.domain import AgentTemplate, AgentType  # noqa: E402
 
@@ -80,7 +81,67 @@ check(merged["turn_compression_instruction"] == "session text",
 
 explicit_null = _with_agent_keys({"max_steps": None}, agent, ("max_steps",))
 check(explicit_null["max_steps"] is None,
-      "an explicit null is a value: it hides the agent's (engine default applies)")
+      "an explicit null is a value: it hides the agent's (no step limit)")
+
+# ---------------------------------------------------------------- max_steps: null = unlimited
+
+section("max_steps: null means no step limit (agent template and session config)")
+
+from app.core.session_config import write_session_config  # noqa: E402
+from app.core.session_runtime import build_adapter  # noqa: E402
+from app.models.domain import Session  # noqa: E402
+
+
+def make_agent(agent_id: str, config: dict) -> AgentTemplate:
+    return AgentTemplate(id=agent_id, name=agent_id, description="",
+                         agent_type=AgentType.TOOL_USE, system_prompt="",
+                         tool_names=[], config=config, openai_model="test-model")
+
+
+def max_steps_of(session_id: str, agent: AgentTemplate, session_config: dict | None = None):
+    """MAX_STEPS of the class build_adapter makes for this session.
+
+    The session's config.json is what the Config tab edits, so the test writes
+    it the way a save does; None leaves it at the default a new session gets.
+    """
+    if session_config is not None:
+        write_session_config(session_id, session_config)
+    else:
+        ensure_session_config(session_id, agent.config)
+    adapter = build_adapter(Session(id=session_id, agent_id=agent.id,
+                                    working_dir=str(ROOT / "wd")), agent)
+    return adapter._build_agent_cls().MAX_STEPS
+
+
+# An agent template without max_steps (main-agent, Orchestrator, work-assistant,
+# xhs assistant today): the generated class gets None, not the old 50.
+check(max_steps_of("s-no-max-steps", make_agent("a-no-max-steps", {})) is None,
+      "agent template without max_steps -> MAX_STEPS None")
+
+# A template that sets its own limit keeps it.
+check(max_steps_of("s-template-16", make_agent("a-template-16", {"max_steps": 16})) == 16,
+      "agent template max_steps=16 -> MAX_STEPS 16")
+
+# The session sets max_steps to null: it overrides the template's 16 with None.
+check(max_steps_of("s-null-over-16", make_agent("a-null-over-16", {"max_steps": 16}),
+                   {"max_steps": None}) is None,
+      "session max_steps=null overrides the template's 16 with None")
+
+# Null means no limit, not "fall back to the agent": the key is what counts.
+check(max_steps_of("s-absent-over-16", make_agent("a-absent-over-16", {"max_steps": 16}),
+                   {"version": 1}) == 16,
+      "a session that leaves max_steps out follows the agent's 16")
+
+# Null passes validation (it is a value the Config tab can save).
+check_session_config({"max_steps": None})
+ok("session config {\"max_steps\": null} passes validation")
+
+# The Config tab's \"0\" shorthand never reaches the config: 0 is still refused.
+raises(lambda: check_session_config({"max_steps": 0}), "max_steps", "max_steps=0")
+
+# The other positive-int keys keep their meaning.
+raises(lambda: check_session_config({"step_reminder_at": 0}), "step_reminder_at",
+       "step_reminder_at=0")
 
 # ---------------------------------------------------------------- validation
 
@@ -165,6 +226,26 @@ check(isinstance(detail, dict) and len(detail.get("errors") or []) == 2,
 after = json.loads((ROOT / "home" / "sessions" / session_id / "config.json")
                    .read_text(encoding="utf-8"))
 check(after.get("max_steps") is None, "a refused save writes nothing")
+
+# max_steps=null is a valid edit (the Config tab's "0"): saved as null on disk,
+# and a session with it still builds — the adapter must not be handed int(None).
+as_dict = dict(stored)
+as_dict["max_steps"] = None
+saved_null = client.put(f"/api/v1/sessions/{session_id}/config", json={"config": as_dict})
+check(saved_null.status_code == 200, f"max_steps=null saved ({saved_null.status_code})")
+on_disk = json.loads((ROOT / "home" / "sessions" / session_id / "config.json")
+                     .read_text(encoding="utf-8"))
+check("max_steps" in on_disk and on_disk["max_steps"] is None,
+      f"max_steps=null is on disk as null (got {on_disk.get('max_steps', 'absent')!r})")
+template = next(a for a in agents if a["id"] == agent_id)
+null_agent = AgentTemplate(id=template["id"], name=template["name"], description="",
+                           agent_type=AgentType.TOOL_USE, system_prompt="",
+                           tool_names=[], config=template.get("config") or {},
+                           openai_model="m")
+check(build_adapter(Session(id=session_id, agent_id=template["id"],
+                            working_dir=str(ROOT / "wd")), null_agent)
+      ._build_agent_cls().MAX_STEPS is None,
+      "a session saved with max_steps=null builds, with no step limit")
 
 # The live adapter behind this session is not started (no turn was run), so
 # check the reload path directly: a fresh adapter, then reload_config.

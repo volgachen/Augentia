@@ -149,7 +149,8 @@ def _positive_int(value) -> bool:
 def validate_turn_overrides(overrides) -> dict:
     """Checked copy of a turn's overrides; ValueError names the bad key.
 
-    Keys left out keep the session's value. max_steps is a positive integer;
+    Keys left out keep the session's value. max_steps is a positive integer
+    (null is not accepted here: the session's own limit, or none, applies);
     step_reminder_at / tool_limit_at / turn_compression_tool_call_threshold a
     positive integer or null (off for this turn); step_reminder /
     tool_limit_message / turn_compression_instruction a non-empty string;
@@ -212,7 +213,7 @@ def make_agent_class(
     *,
     name: str,
     system_prompt: str,
-    max_steps: int = 50,
+    max_steps: int | None = None,
     compression_token_threshold: int | None = None,
     compression_turn_threshold: int | None = None,
     turn_compression_tool_call_threshold: int | None = None,
