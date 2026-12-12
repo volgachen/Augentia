@@ -5,6 +5,8 @@ scripted model — no network, never touches backend/.env's real database.
 
 Covers:
   - validate_turn_overrides: allowed keys, types, null only where it means "off"
+    (max_steps takes no null: a turn cannot lift the session's limit, it can
+    only lower it)
   - CAgent adapter: max_steps / tool_limit_at / step_reminder apply to that
     turn only; null switches a configured setting off for the turn; the user
     row records metadata.turn_overrides
@@ -384,6 +386,32 @@ def test_http() -> None:
             msgs = c.get(f"/api/v1/sessions/{sid}/messages").json()
             check(any(m["id"] == plain["id"] for m in msgs),
                   "rejected retry deleted nothing")
+
+            # An agent template with no max_steps has no step limit (the default):
+            # through the real route its session runs past the old 50. The model
+            # answers in words on call 55, which is what ends the turn. It has
+            # to be in place before the session starts: the adapter builds its
+            # model once, at start.
+            stop_at = 55
+            long_calls: list[int] = []
+
+            async def long_model(*, messages, tools, tool_choice=None):
+                long_calls.append(1)
+                if len(long_calls) >= stop_at:
+                    return {"content": "done"}
+                return {"tool_calls": [{"id": f"f{len(long_calls)}", "name": "read",
+                                        "arguments": {"file_path": "notes.txt"}}]}
+
+            cagent_module._make_model = lambda client, name: long_model
+            try:
+                free_sid = make_session(make_agent("ov-http-free", {}))
+                r = c.post(f"/api/v1/sessions/{free_sid}/messages", json={"content": "go"})
+                check(r.status_code == 202, f"POST to a no-limit session -> 202 (got {r.status_code})")
+                wait_idle(free_sid, 1)
+                check(len(long_calls) == stop_at,
+                      f"a session with no max_steps ran {len(long_calls)} steps, past the old 50")
+            finally:
+                cagent_module._make_model = lambda client, name: model
 
     finally:
         cagent_module._make_model = original

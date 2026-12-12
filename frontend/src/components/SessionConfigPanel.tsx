@@ -25,6 +25,9 @@ interface Spec {
   // "int" / "int|null": number or empty (null); "text" / "text|null": string;
   // "json": object rendered as pretty JSON.
   kind: "int" | "int|null" | "text" | "text|null" | "json";
+  // Only for kind "int": empty deletes the key (the session follows the agent)
+  // and "0" is saved as null, the backend's "no limit" (0 itself is rejected).
+  zeroIsNull?: boolean;
   rows?: number;
   group: string;
 }
@@ -91,8 +94,9 @@ const SPECS: Spec[] = [
   {
     key: "max_steps",
     label: "Max steps per turn",
-    hint: "一轮里最多几次模型调用。留空＝跟随 agent。",
+    hint: "一轮里最多几次模型调用。填数字＝这一轮最多这么多次模型调用；留空＝跟随 agent；填 0＝不限步数。",
     kind: "int",
+    zeroIsNull: true,
     group: "Limits",
   },
   {
@@ -187,7 +191,12 @@ function explainSaveError(message: string): string[] {
   return [message];
 }
 
-function toText(spec: Spec, value: unknown): string {  if (value === undefined || value === null) return "";
+function toText(spec: Spec, value: unknown): string {
+  if (value === undefined || value === null) {
+    // A saved null on a zeroIsNull field is "no limit": shown as the "0" that
+    // writes it, so it does not look like "follow the agent" (key absent).
+    return value === null && spec.zeroIsNull ? "0" : "";
+  }
   if (spec.kind === "json") return JSON.stringify(value, null, 2);
   return String(value);
 }
@@ -195,12 +204,18 @@ function toText(spec: Spec, value: unknown): string {  if (value === undefined |
 function fromText(spec: Spec, text: string): { value?: unknown; error?: string } {
   const trimmed = text.trim();
   if (!trimmed) {
-    // Empty always means "this session does not set it".
-    return spec.kind === "text" || spec.kind === "json" ? { value: undefined } : { value: null };
+    // Empty means "this session does not set it". Text/json fields and a
+    // zeroIsNull field drop the key; the other numeric fields write null,
+    // which for them the backend reads the same way (not set).
+    if (spec.kind === "text" || spec.kind === "json") return { value: undefined };
+    if (spec.zeroIsNull) return { value: undefined };
+    return { value: null };
   }
   if (spec.kind === "int" || spec.kind === "int|null") {
     const n = Number(trimmed);
     if (!Number.isInteger(n) || n < 0) return { error: `${spec.label} 需要非负整数` };
+    // "0" is the shorthand for "no limit": saved as null, never as 0.
+    if (n === 0 && spec.zeroIsNull) return { value: null };
     return { value: n };
   }
   if (spec.kind === "json") {
