@@ -57,7 +57,6 @@ logger = logging.getLogger("augentia.adapter.cagent")
 _TOOL_RESULT_MAX = 8000
 _EVENT_QUEUE_MAX = 256
 _FROM_SESSION_RE = re.compile(r"^\[from-session:([^\]]+)\]\s")
-_DEFAULT_MAX_STEPS = 50
 # STATUS payload after a turn that compressed history (clients reload it).
 HISTORY_COMPRESSED = "history_compressed"
 # STATUS events around a summarizer call (the stored status is COMPRESSING
@@ -468,7 +467,8 @@ class CAgentAdapter(BaseAgentAdapter):
             self,
             name="Augentia Agent",
             system_prompt=self._system_prompt or "",
-            max_steps=int(self._config.get("max_steps", _DEFAULT_MAX_STEPS)),
+            # None (key absent, or null in the config) means no step limit.
+            max_steps=self._config.get("max_steps"),
             compression_token_threshold=self._config.get("compression_token_threshold"),
             compression_turn_threshold=self._config.get("compression_turn_threshold"),
             turn_compression_tool_call_threshold=self._config.get(

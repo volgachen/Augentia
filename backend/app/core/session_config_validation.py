@@ -16,6 +16,9 @@ Precedence: a runtime key set in the session's config wins over the same key
 on the agent (app.core.session_runtime._with_agent_keys). Null means "not
 set" for thresholds and switches (the agent's value, if any, applies again);
 for a string that must be non-empty, null clears the session's own value.
+The exception is max_steps: a session config that sets it to null means "no
+step limit", overriding the agent's value; to follow the agent, leave the key
+out.
 """
 
 from __future__ import annotations
@@ -66,8 +69,11 @@ _NON_EMPTY_STRINGS = (
     "step_reminder",
     "tool_limit_message",
 )
-_POSITIVE_INTS = ("max_steps", "step_reminder_at", "tool_limit_at")
+_POSITIVE_INTS = ("step_reminder_at", "tool_limit_at")
+# max_steps null means "no step limit" (it does not fall back to the agent's
+# value: the session sets the key, and its value is null).
 _NULLABLE_POSITIVE_INTS = (
+    "max_steps",
     "compression_token_threshold",
     "compression_turn_threshold",
     "turn_compression_tool_call_threshold",
@@ -85,7 +91,8 @@ def check_session_config(config: Any) -> None:
     """Raise SessionConfigError when any known key is malformed.
 
     An absent or null key is fine everywhere: it means the session does not
-    set it (the agent's value applies).
+    set it (the agent's value applies). For max_steps, null is a value of its
+    own: no step limit.
     """
     if not isinstance(config, dict):
         raise SessionConfigError(["config must be an object"])
