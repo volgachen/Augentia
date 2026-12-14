@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from app.adapters.base import StreamEvent, StreamEventType
 from app.db.interface import IAgentDatabase
 from app.db.deps import get_db
-from app.models.domain import Session, SessionStatus, MessageRole, AgentType
+from app.models.domain import Session, SessionStatus, MessageRole, AgentTemplate, AgentType
 from app.auth import is_websocket_authenticated
 from app.adapters.registry import AdapterRegistry, get_registry
 from app.core.session_config import ensure_session_config, write_session_config
@@ -19,7 +19,7 @@ from app.plugins.events import PluginEvent
 from app.plugins.host import PluginHost, SessionPluginInfo, get_plugin_host
 from app.core.session_share import read_share, write_share
 from app.core.session_prompt import effective_system_prompt, replace_runtime_working_dir
-from app.core.session_runtime import build_runner, get_or_rehydrate
+from app.core.session_runtime import build_runner, get_or_rehydrate, merged_runtime_config
 from app.core.branch_join import is_branch_summary, joined_result_for, joined_turn_rows
 from app.core import dispatching
 from app.core.compressed import COMPRESSED_BY, DELETED_BY, is_completed_mark, is_summary
@@ -845,10 +845,20 @@ async def _save_session_config(
     session_id: str,
     config: dict,
     stored: dict,
+    agent: AgentTemplate,
     registry: AdapterRegistry,
     host: PluginHost,
 ) -> dict:
-    """Validate, write and hot-apply a whole session config; returns it masked."""
+    """Validate, write and hot-apply a whole session config; returns it masked.
+
+    `config` is the session's own config (what a save sends), `agent` the
+    template it belongs to. The file on disk stays the session's own config,
+    but a live adapter is reloaded with the agent's runtime keys merged back
+    in (merged_runtime_config): the adapter's config is always the merged
+    one, so handing it the bare file would drop every key the session
+    inherits from its agent — the template's max_steps would become no step
+    limit, its compression thresholds would go back to the defaults.
+    """
     try:
         check_session_config(config)
     except SessionConfigError as e:
@@ -867,7 +877,8 @@ async def _save_session_config(
     except KeyError:
         runner = None
     if runner is not None:
-        await runner.reload_config(config)
+        # The final session config (after prepare_for_write), merged with the agent.
+        await runner.reload_config(merged_runtime_config(config, agent))
     await host.sync_session_services(session_id)
     return session_settings.mask_config(host, config)
 
@@ -886,7 +897,7 @@ async def update_session_config(
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     stored = ensure_session_config(session_id, agent.config)
-    return await _save_session_config(session_id, body.config, stored, registry, host)
+    return await _save_session_config(session_id, body.config, stored, agent, registry, host)
 
 
 @router.get("/{session_id}/plugins", response_model=list[SessionPluginInfo], response_model_by_alias=True)
@@ -930,7 +941,7 @@ async def update_session_plugin(
     if enabled is not None:
         entry[session_settings.ENABLED_KEY] = enabled
     plugins[plugin_id] = entry
-    saved = await _save_session_config(session_id, {**stored, "plugins": plugins}, stored, registry, host)
+    saved = await _save_session_config(session_id, {**stored, "plugins": plugins}, stored, agent, registry, host)
     view = next((p for p in host.session_plugins(saved, session_id) if p.id == plugin_id), None)
     if view is None:  # pragma: no cover — the entry we just wrote makes it relevant
         raise HTTPException(status_code=500, detail="plugin vanished after save")
