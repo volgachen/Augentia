@@ -28,6 +28,31 @@ async def ensure_system_prompt_snapshot(
     return await db.update_session_system_prompt_snapshot(session.id, prompt)
 
 
+# Agent-level config keys that apply to a session until the session's own
+# config.json sets the same key: the ones CAgentAdapter reads at run time
+# (max_steps, the compression thresholds, model params, image settings, ...)
+# plus tool_approvals. build_adapter merges them in for every adapter it
+# builds; the session config routers merge the same keys back in before a
+# saved config is hot-applied to a live adapter (routers/sessions.py), so a
+# save cannot drop what the session inherits from its agent.
+#
+# Each key is replaced as a whole, never merged per sub-key: a session that
+# sets tool_approvals hides the agent's tool_approvals entirely (same as
+# tool_permissions and model_params). To keep one of the agent's entries,
+# the session's config has to list it too.
+RUNTIME_CONFIG_KEYS = (
+    "max_steps", "compression_token_threshold", "compression_turn_threshold",
+    "turn_compression_tool_call_threshold", "turn_compression_instruction",
+    "turn_compression_marker",
+    "compression_instruction", "compression_model", "compression_send_tools",
+    "compression_api_format",
+    "model_params", "compression_model_params",
+    "vision", "image_detail", "tool_image_limit", "tool_image_mode",
+    "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message",
+    "tool_approvals",
+)
+
+
 def _with_agent_keys(session_config: dict, agent: AgentTemplate, keys) -> dict:
     """Session config plus the given agent-level config keys it does not set.
 
@@ -43,6 +68,23 @@ def _with_agent_keys(session_config: dict, agent: AgentTemplate, keys) -> dict:
     return config
 
 
+def merged_runtime_config(session_config: dict, agent: AgentTemplate) -> dict:
+    """The config an adapter for this session runs on.
+
+    The session's config.json over the agent template's runtime keys
+    (RUNTIME_CONFIG_KEYS): a key the session sets wins, even as null (a
+    session max_steps: null means no step limit, not "back to the agent's");
+    the agent fills in the rest. Same result on a fresh build and on a
+    reload, which is what lets a Config-tab save change some keys without
+    dropping the others the session inherits.
+
+    `session_config` must be the session's own config (config.json), not an
+    already merged one: a merged config has every agent key in it, so
+    nothing would be left to fill in.
+    """
+    return _with_agent_keys(session_config, agent, RUNTIME_CONFIG_KEYS)
+
+
 def build_adapter(session: Session, agent: AgentTemplate, db: IAgentDatabase | None = None) -> "BaseAgentAdapter":
     session_config = ensure_session_config(session.id, agent.config)
     if agent.agent_type == AgentType.TOOL_USE:
@@ -53,15 +95,7 @@ def build_adapter(session: Session, agent: AgentTemplate, db: IAgentDatabase | N
         if engine not in (None, "cagent"):
             logger.warning("agent=%s config.engine=%r is no longer supported; using cagent",
                            agent.id, engine)
-        config = _with_agent_keys(session_config, agent, (
-            "max_steps", "compression_token_threshold", "compression_turn_threshold",
-            "turn_compression_tool_call_threshold", "turn_compression_instruction",
-            "turn_compression_marker",
-            "compression_instruction", "compression_model", "compression_send_tools",
-            "compression_api_format",
-            "model_params", "compression_model_params",
-            "vision", "image_detail", "tool_image_limit", "tool_image_mode",
-            "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message"))
+        config = merged_runtime_config(session_config, agent)
         # PUT /sessions/{id}/model: the session's own model / params replace the
         # agent's. Params replace as a whole; a summarizer without its own
         # compression_model / compression_model_params follows them too.
