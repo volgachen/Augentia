@@ -63,11 +63,23 @@ def runtime_context_prompt(session: Session) -> str:
                 "default shell. POSIX shell syntax may not be supported."
             )
 
+    parent_note = ""
+    if session.parent_session_id:
+        # Only subagent sessions get this; operator-created sessions (no
+        # parent) keep the historical prompt byte for byte.
+        parent_note = (
+            f"\n- Dispatched by session: {session.parent_session_id}"
+            "\n- Reply to that session with the session_send tool "
+            "(target_session_id = that id) when the task is done, when you are "
+            "blocked, or when you need a decision."
+        )
+
     return (
         "# Runtime context\n"
         f"- Operating system: {os_name}\n"
         f"- Current working directory: {working_dir}\n"
         f"- Session start time: {session.created_at.isoformat()}"
+        f"{parent_note}"
         f"{shell_note}"
     )
 

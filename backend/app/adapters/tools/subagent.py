@@ -162,7 +162,12 @@ class SubagentTool(BaseTool):
         logger.info("subagent session created id=%s label=%s", new_id, label)
 
         # ---- 2) Send the first task ----
-        msg_body = {"content": task}
+        # from_session_id makes the gateway prefix the stored row with
+        # "[from-session:<parent>] " and record the column, so the child knows
+        # which session dispatched it.
+        msg_body: dict = {"content": task}
+        if parent_session_id:
+            msg_body["from_session_id"] = parent_session_id
         try:
             async with httpx.AsyncClient(
                 timeout=_POST_MESSAGE_TIMEOUT, trust_env=False
