@@ -235,6 +235,10 @@ export interface StreamEvent {
   borrowedFrom?: string;
   // Client-only: when the row's text was edited by hand (metadata.edited_at).
   editedAt?: string;
+  // Client-only: when the row was created. History rows carry the server's
+  // message.created_at; live rows carry the moment the frame arrived (the
+  // stream carries no timestamp), so they can be off by the client clock.
+  at?: string;
   // Client-only, on "compression" events loaded from history.
   compression?: CompressionInfo;
 }
