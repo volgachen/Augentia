@@ -9,6 +9,7 @@ aiomysql
 markdownify
 jsonschema
 pillow
-# CAgent agent-loop framework (engine="cagent"). Local-first setup: editable
-# install from the sibling checkout; adjust the path to your CAgent clone.
-cagent @ git+ssh://git@github.com/volgachen/CAgent.git@b0dcb89
+# CAgent agent-loop framework (engine="cagent"). Deploy/CI use this PyPI pin;
+# for local development, pip install -e <CAgent clone> (re-running this file
+# replaces that editable install).
+cagent==0.6.0
