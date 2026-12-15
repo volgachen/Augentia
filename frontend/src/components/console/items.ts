@@ -154,6 +154,7 @@ function buildFlatItems(events: StreamEvent[]): ConsoleItem[] {
         items.push({
           type: "assistant_message", data: content, message_id: event.message_id,
           deleted: event.deleted, borrowedFrom: event.borrowedFrom, editedAt: event.editedAt,
+          at: event.at,
         });
       }
       for (const [index, toolCall] of (payload.tool_calls ?? []).entries()) {
