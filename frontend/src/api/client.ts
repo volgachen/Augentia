@@ -28,12 +28,71 @@ import { API_BASE, WS_API_BASE } from "./backend";
 const BASE = API_BASE;
 const WS_BASE = WS_API_BASE;
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
+// Default upper bound for ordinary endpoints (session create, plugin
+// enable/reload, config writes…). Endpoints that wait on an external model or
+// service must opt out explicitly with LONG_REQUEST_TIMEOUT_MS: aborting the
+// fetch does not stop the backend, so a short timeout there would report an
+// error while the backend goes on and changes data.
+const REQUEST_TIMEOUT_MS = 30_000;
+// Auth check only has to round-trip a tiny JSON document. This is what bounds
+// "Checking authentication…" when the backend address points at a host that
+// drops packets (firewall, wrong LAN IP, dead VPN route): the browser's fetch
+// would otherwise hang for minutes, with no way back to the settings dialog.
+const AUTH_CHECK_TIMEOUT_MS = 5_000;
+// For endpoints that synchronously wait on an external model or service. The
+// backend has no timeout of its own on these, and aborting the fetch does not
+// stop the work: the UI would show an error while the backend finishes and
+// changes data underneath it. 10 minutes is generous for a summarizer call
+// over a long history; if it really takes that long something is wrong.
+const LONG_REQUEST_TIMEOUT_MS = 600_000;
+
+// Combine the default timeout with a signal the caller may have passed, so
+// both stay in effect. AbortSignal.any is available in all browsers that ship
+// AbortSignal.timeout (Chrome 116+, Firefox 124+, Safari 17.4+); the fallback
+// is for runtimes without it.
+function withTimeout(
+  signal: AbortSignal | null | undefined,
+  ms: number,
+): { signal: AbortSignal; timedOut: () => boolean } {
+  const timeout = AbortSignal.timeout(ms);
+  if (!signal) return { signal: timeout, timedOut: () => timeout.aborted };
+  if (typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([signal, timeout]), timedOut: () => timeout.aborted };
+  }
+  // Without AbortSignal.any, keep the caller's abort working: forward it to a
+  // controller that also fires on timeout.
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  timeout.addEventListener("abort", () => controller.abort(timeout.reason), { once: true });
+  return { signal: controller.signal, timedOut: () => timeout.aborted };
+}
+
+// Thrown when the request-level timeout fires (as opposed to the caller
+// aborting the request through their own signal).
+export class RequestTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`请求超时：${ms / 1000} 秒内后端没有响应`);
+    this.name = "RequestTimeoutError";
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+  const { signal: callerSignal, ...rest } = init ?? {};
+  const { signal, timedOut } = withTimeout(callerSignal, timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      ...rest,
+      signal,
+    });
+  } catch (error) {
+    if (timedOut()) throw new RequestTimeoutError(timeoutMs);
+    throw error;
+  }
   if (res.status === 401 && path !== "/auth/login") {
     window.dispatchEvent(new Event("augentia:unauthorized"));
   }
@@ -120,7 +179,11 @@ export type UpdateAgentPayload = Partial<Omit<CreateAgentPayload, "agent_type">>
 
 export const api = {
   auth: {
-    me: () => request<{ authenticated: boolean; auth_enabled: boolean }>("/auth/me"),
+    // Short timeout: see AUTH_CHECK_TIMEOUT_MS. With a dead backend address the
+    // user lands on the login page (which has the backend settings button)
+    // within seconds instead of staring at "Checking authentication…".
+    me: () =>
+      request<{ authenticated: boolean; auth_enabled: boolean }>("/auth/me", undefined, AUTH_CHECK_TIMEOUT_MS),
     login: (password: string) =>
       request<{ authenticated: boolean; auth_enabled: boolean }>("/auth/login", {
         method: "POST",
@@ -151,6 +214,10 @@ export const api = {
     upload: uploadAttachment,
   },
   sessions: {
+    // Keeps the 30s default on purpose: git worktree add / copytree are local
+    // IO that normally take a second or two, and adapter.start() makes no
+    // model call. If it does hang, the repository is the problem and an early
+    // error is better than a long wait.
     create: (
       agent_id: string,
       source_dir: string | null,
@@ -279,11 +346,14 @@ export const api = {
         method: "PUT",
         body: JSON.stringify({ enabled }),
       }),
+    // Backend runs the summarizer model synchronously and has no timeout of
+    // its own; a long history on a slow model can take minutes. Must not hit
+    // the 30s default (see LONG_REQUEST_TIMEOUT_MS).
     compress: (id: string, options?: CompressOptions) =>
       request<CompressResult>(`/sessions/${id}/compress`, {
         method: "POST",
         ...(options ? { body: JSON.stringify(options) } : {}),
-      }),
+      }, LONG_REQUEST_TIMEOUT_MS),
     tasks: (id: string) => request<Task[]>(`/sessions/${id}/tasks`),
     delete: (id: string) =>
       request<void>(`/sessions/${id}`, { method: "DELETE" }),
