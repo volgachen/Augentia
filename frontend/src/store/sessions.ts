@@ -152,6 +152,8 @@ export function messageToEvent(m: Message): StreamEvent {
   if (typeof editedAt === "string" && editedAt) event = { ...event, editedAt };
   const owner = m.metadata?.borrowed_from;
   if (typeof owner === "string" && owner) event = { ...event, borrowedFrom: owner };
+  // History rows: the server's own timestamp (exact).
+  if (typeof m.created_at === "string" && m.created_at) event = { ...event, at: m.created_at };
   return event;
 }
 
@@ -420,7 +422,11 @@ export const useStore = create<Store>((set, get) => {
               ...entry,
               session: nextSession,
               events: shouldAppendEvent
-                ? [...entry.events, frame as StreamEvent]
+                ? // The stream frame carries no timestamp: stamp it with the
+                  // client clock as it arrives. Better an approximate time than
+                  // a live row with no time at all; a later history reload
+                  // replaces it with the server's created_at.
+                  [...entry.events, { ...(frame as StreamEvent), at: new Date().toISOString() }]
                 : entry.events,
               pendingConfirms,
               attentionUnread: isCurrent

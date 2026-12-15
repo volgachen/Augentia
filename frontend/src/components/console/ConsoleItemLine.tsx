@@ -202,6 +202,31 @@ function EditButton({ onEdit, disabled }: { onEdit: () => void; disabled: boolea
   );
 }
 
+// When the row was created, left of the hover buttons. Same day -> HH:MM,
+// otherwise MM-DD HH:MM, in the viewer's timezone; the title carries the full
+// local date and time down to the second.
+function RowTime({ at }: { at?: string }) {
+  if (!at) return null;
+  const when = new Date(at);
+  if (isNaN(when.getTime())) return null;
+  const now = new Date();
+  const sameDay =
+    when.getFullYear() === now.getFullYear() &&
+    when.getMonth() === now.getMonth() &&
+    when.getDate() === now.getDate();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = `${pad(when.getHours())}:${pad(when.getMinutes())}`;
+  const label = sameDay ? time : `${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${time}`;
+  return (
+    <span
+      className="shrink-0 mt-0.5 text-[10px] text-gray-600 tabular-nums select-none"
+      title={when.toLocaleString()}
+    >
+      {label}
+    </span>
+  );
+}
+
 function EditedBadge({ editedAt }: { editedAt?: string }) {
   if (!editedAt) return null;
   const when = new Date(editedAt);
@@ -337,6 +362,7 @@ function EventLine({
         <EditedBadge editedAt={event.editedAt} />
         {hasImages && <ImageThumbs images={event.images} />}
       </div>
+      <RowTime at={event.at} />
       {onEditText && <EditButton onEdit={() => setTextEditing(true)} disabled={generating} />}
       {canDiverge && (
         <DivergeButton
@@ -627,6 +653,7 @@ function CompressionBlock({
             </a>
           )}
         </div>
+        <RowTime at={group.event.at} />
         {onEditText && <EditButton onEdit={() => setTextEditing(true)} disabled={editDisabled} />}
         {onDiverge && (
           <DivergeButton
