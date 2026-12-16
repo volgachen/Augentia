@@ -12,4 +12,4 @@ pillow
 # CAgent agent-loop framework (engine="cagent"). Deploy/CI use this PyPI pin;
 # for local development, pip install -e <CAgent clone> (re-running this file
 # replaces that editable install).
-cagent==0.6.0
+cagent==0.6.2

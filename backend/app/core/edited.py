@@ -25,8 +25,8 @@ is replaced.
 
 Readers that follow edits: as_of (a branch made before the edit keeps the
 old version), compressed_messages (an edited summary still expands to what
-the original covered: the covered rows name the first id of the chain in
-compressed_by), locate_message (edited_to leads from an old id to the
+every version of it covered, and to what the summaries it folded in
+covered), locate_message (edited_to leads from an old id to the
 current row).
 """
 
