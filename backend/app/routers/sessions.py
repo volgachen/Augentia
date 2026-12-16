@@ -24,7 +24,7 @@ from app.core.branch_join import is_branch_summary, joined_result_for, joined_tu
 from app.core import dispatching
 from app.core.compressed import COMPRESSED_BY, DELETED_BY, is_completed_mark, is_summary
 from app.core.borrowed import BORROWED_FROM, aware, is_borrowed
-from app.core.edited import EDITED_TO, NotEditable, original_id, replacement
+from app.core.edited import EDIT_FROM, EDITED_TO, NotEditable, replacement
 from app.core.workspace import (
     copy_workspace,
     create_git_worktree,
@@ -1048,13 +1048,55 @@ async def compressed_messages(db: IAgentDatabase, session_id: str, summary_id: s
         return transcript_messages(await joined_turn_rows(db, joined), include_compression=True)
     if not any(m.id == summary_id and is_summary(m) for m in rows):
         raise KeyError(f"Summary '{summary_id}' not found")
-    # An edited summary still stands for what the original covered: those
-    # rows name the first id of its edit chain (app.core.edited).
-    covered_by = original_id({m.id: m for m in rows}, summary_id)
     return transcript_messages(
-        [m for m in rows if (m.metadata or {}).get(COMPRESSED_BY) == covered_by],
+        [m for m in rows if (m.metadata or {}).get(COMPRESSED_BY) in covered_by_ids(rows, summary_id)],
         include_compression=True,
     )
+
+
+def covered_by_ids(rows: list, summary_id: str) -> set[str]:
+    """Every summary id whose rows count as covered by `summary_id`, so that
+    expanding it shows all the originals.
+
+    Its own edit chain first: the rows the first version of an edited summary
+    replaced name that first id in compressed_by (app.core.edited), while rows
+    a later version replaced name that later version, so every id on the chain
+    (edit_from back to the first, edited_to forward to the newest) is kept.
+
+    Then, transitively, the edit chains of the summaries this one folded in:
+    a range summary can replace an earlier summary row (a merged range), and
+    the rows that earlier summary replaced still name it, not the new one.
+    Without this, expanding the merged summary would show only what it
+    replaced directly and drop everything the folded summary had covered.
+    Ids are matched against all rows, deleted ones included.
+    """
+    by_id = {m.id: m for m in rows}
+    covered: set[str] = set()
+    pending = [summary_id]
+    while pending:
+        current = pending.pop()
+        if current in covered:
+            continue
+        covered.add(current)
+        chain = [current]
+        # Walk edit_from back to the first version and edited_to forward to
+        # the newest; the loop guard on `covered` keeps a malformed chain
+        # (a cycle) from spinning.
+        for step in (EDIT_FROM, EDITED_TO):
+            walker = current
+            while True:
+                row = by_id.get(walker)
+                nxt = (row.metadata or {}).get(step) if row is not None else None
+                if not nxt or nxt in covered or nxt in chain:
+                    break
+                chain.append(nxt)
+                walker = nxt
+        covered.update(chain)
+        # Summaries this one (or any version of it) replaced directly.
+        for summary in chain:
+            pending.extend(m.id for m in rows
+                           if (m.metadata or {}).get(COMPRESSED_BY) == summary and is_summary(m))
+    return covered
 
 
 async def locate_message(db: IAgentDatabase, session_id: str, message_id: str) -> dict:
@@ -1104,7 +1146,14 @@ async def locate_message(db: IAgentDatabase, session_id: str, message_id: str) -
             if current.id == message_id:
                 message_id = edited_to
             elif expand and expand[-1] == current.id:
-                expand[-1] = edited_to
+                # The summary this row was found under was itself edited. The
+                # edited copy is what to expand, unless it was compressed
+                # again (folded into a newer summary): then it is a covered
+                # row too, so drop it and keep following compressed_by up to
+                # the summary that is actually shown.
+                expand.pop()
+                if rows[edited_to].deleted_at is None:
+                    expand.append(edited_to)
             current = rows[edited_to]
             continue
         summary_id = metadata.get(COMPRESSED_BY)
