@@ -75,6 +75,61 @@ def _bash_to_windows_slash_path(path: str) -> str:
     return _windows_slash_path(path)
 
 
+def _same_dir(a: str | None, b: str | None) -> bool:
+    """Whether two paths name the same directory, ignoring presentation.
+
+    Compares the resolved, case-folded forms so that `D:/x`, `d:/x/` and
+    `D:\\x` (and a Windows 8.3 short name for the same place) all count as
+    equal. Two missing paths count as equal only when both are None.
+    """
+    if a is None or b is None:
+        return a is None and b is None
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except OSError:
+        return os.path.normcase(a) == os.path.normcase(b)
+
+
+def _display_path(path: str | None) -> str:
+    """A path as shown to the model in a result header.
+
+    Forward slashes and no trailing separator, so Windows and Git Bash
+    spellings of the same directory look alike in the message.
+    """
+    if not path:
+        return "(进程默认)"
+    return path.replace("\\", "/").rstrip("/") or "/"
+
+
+def _result_header(returncode: int, start_cwd: str | None, end_cwd: str | None,
+                   fallback_from: str | None) -> str:
+    """First line of a foreground result.
+
+    `[exit code: N]` on its own when the directory did not change.
+
+    Two different situations add a note, both on this first line so a long
+    output cannot bury it:
+
+    - The command ended in another directory (the model ran `cd`): the new
+      directory is shown as `[cwd: ...]`. Only when it changed; a command
+      that stays put adds nothing.
+    - The command could not run where it was supposed to because that
+      directory no longer exists, and ran somewhere else instead: the note
+      names both the missing directory and where the command actually ran.
+      This is reported once, on the command it happened on, and is the
+      model's only signal that it has dropped out of its working directory.
+    """
+    header = f"[exit code: {returncode}]"
+    if fallback_from is not None:
+        header += (
+            f" [工作目录 {_display_path(fallback_from)} 不存在，"
+            f"已切回 {_display_path(end_cwd)}]"
+        )
+    elif not _same_dir(start_cwd, end_cwd):
+        header += f" [cwd: {_display_path(end_cwd)}]"
+    return header + "\n"
+
+
 def _wrap_with_cwd_capture(command: str, cwd_file: str) -> str:
     """Append a `pwd -P` capture using a shell-native path for the side file.
 
@@ -216,7 +271,24 @@ class BashTool(BaseTool):
 
     def _effective_cwd(self) -> str | None:
         """Where the next command runs: the relayed cwd if a prior `cd` advanced
-        it, else the session's static working_dir."""
+        it, else the session's static working_dir.
+
+        Re-checked on every call because the directory can vanish between two
+        bash calls — a command that removes its own cwd, a deleted worktree, a
+        cleaned temp dir. Handing a dead path to create_subprocess_* raises
+        NotADirectoryError and would fail the whole turn, so a relayed cwd
+        that is no longer a directory is dropped here and the next command
+        falls back to working_dir.
+
+        Returning None (working_dir itself is gone) is a last resort, not the
+        normal path: the child then inherits the backend process's cwd. That is
+        still better than refusing to run — the model gets a result and can
+        recover — but it is no longer inside the session directory.
+        """
+        if self._cwd is not None and not os.path.isdir(self._cwd):
+            self._cwd = None
+        if self.working_dir and not os.path.isdir(self.working_dir):
+            return None
         return self._cwd or self.working_dir
 
     def _get_bash_path(self) -> str | None:
@@ -231,28 +303,86 @@ class BashTool(BaseTool):
             return None
         return [bash_path, "-lc", command]
 
+    async def _spawn(
+        self,
+        bash_args: list[str] | None,
+        command: str,
+        cwd: str | None,
+        **kwargs,
+    ) -> tuple[asyncio.subprocess.Process | None, OSError | None, bool]:
+        """Start the child, retrying once in the backend process's cwd if the
+        first attempt fails to start.
+
+        `cwd` is validated by _effective_cwd() right before this, but the
+        directory can still disappear in between, or the OS can refuse the
+        spawn for another reason. The retry passes cwd=None so the child
+        inherits the backend process's directory; the relayed cwd is dropped
+        so later calls go back to working_dir.
+
+        Returns (proc, None, False) on the first attempt, (proc, None, True)
+        when the retry succeeded, and (None, error, False) when both failed.
+        The caller turns the error into a tool result the model can act on,
+        instead of letting the OSError escape and take the whole turn down.
+        """
+        first_error: OSError | None = None
+        try:
+            return await self._create_subprocess(bash_args, command, cwd, **kwargs), None, False
+        except OSError as exc:
+            first_error = exc
+
+        self._cwd = None
+        try:
+            return await self._create_subprocess(bash_args, command, None, **kwargs), None, True
+        except OSError as second_error:
+            print(
+                f"[bash] could not start: {second_error!r} "
+                f"(first attempt with cwd={cwd!r}: {first_error!r})",
+                file=sys.stderr,
+            )
+            return None, second_error, False
+
+    async def _create_subprocess(
+        self,
+        bash_args: list[str] | None,
+        command: str,
+        cwd: str | None,
+        **kwargs,
+    ) -> asyncio.subprocess.Process:
+        if bash_args:
+            return await asyncio.create_subprocess_exec(*bash_args, cwd=cwd, **kwargs)
+        return await asyncio.create_subprocess_shell(command, cwd=cwd, **kwargs)
+
+    @staticmethod
+    def _spawn_error(error: OSError | None, cwd: str | None) -> str:
+        """Tool result for a command that could not be started at all.
+
+        Handled back to the model as an ordinary tool result so it can change
+        course (cd elsewhere, recreate the directory, ...) instead of the turn
+        dying with the work of its earlier steps already lost.
+        """
+        shown_cwd = _display_path(cwd)
+        error_type = type(error).__name__ if error is not None else "OSError"
+        error_text = str(error) if error is not None else "unknown error"
+        return f"[bash 无法启动] {error_type}: {error_text}\n工作目录：{shown_cwd}"
+
     async def _run_background(self, command: str) -> str:
         path = _log_path()
         # Keep the file handle open for the lifetime of the child; the OS closes
         # it when the detached process exits.
         log_file = open(path, "wb")
         bash_args = self._bash_command_args(command)
-        if bash_args:
-            proc = await asyncio.create_subprocess_exec(
-                *bash_args,
-                stdout=log_file,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-                cwd=self._effective_cwd(),
-            )
-        else:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=log_file,
-                stderr=asyncio.subprocess.STDOUT,
-                start_new_session=True,
-                cwd=self._effective_cwd(),
-            )
+        cwd = self._effective_cwd()
+        proc, error, _retried = await self._spawn(
+            bash_args,
+            command,
+            cwd,
+            stdout=log_file,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+        if proc is None:
+            log_file.close()
+            return self._spawn_error(error, cwd)
         return (
             f"[Running in background] pid={proc.pid}\n"
             f"Output is being written to: {path}"
@@ -269,20 +399,23 @@ class BashTool(BaseTool):
         if cwd_file:
             bash_args = self._bash_command_args(_wrap_with_cwd_capture(command, cwd_file))
 
-        if bash_args:
-            proc = await asyncio.create_subprocess_exec(
-                *bash_args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=self._effective_cwd(),
-            )
-        else:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=self._effective_cwd(),
-            )
+        # Where the model believes this command runs, and whether that
+        # directory still existed when the call started (checked now, not
+        # after the command: the command itself may be what removes it).
+        start_cwd = self._cwd or self.working_dir
+        start_cwd_gone = bool(start_cwd) and not os.path.isdir(start_cwd)
+        cwd = self._effective_cwd()
+        proc, error, retried = await self._spawn(
+            bash_args,
+            command,
+            cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        if proc is None:
+            if cwd_file:
+                _read_cwd_file(cwd_file)  # discard result, just clean up
+            return self._spawn_error(error, cwd)
 
         try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -296,13 +429,52 @@ class BashTool(BaseTool):
                 f"$ {command}"
             )
 
+        # fallback_from: the directory this command was meant to run in but
+        # could not, when it ran somewhere else instead. Either the intended
+        # directory was already gone when the call started, or the spawn was
+        # retried with cwd=None (then the refused cwd is the one to name).
+        # Reported once, here; nothing is remembered.
+        fallback_from: str | None = None
+        if retried:
+            fallback_from = cwd if cwd else start_cwd
+        elif start_cwd_gone:
+            fallback_from = start_cwd
+
         if cwd_file:
             new_cwd = _read_cwd_file(cwd_file)
-            if new_cwd:
+            if retried:
+                # The child ran in the backend process's cwd, not where the
+                # model thought it was. Adopting that directory as the relayed
+                # cwd would silently move the session, so the relay stays unset
+                # and the next call resumes from working_dir.
+                end_cwd = new_cwd
+            elif new_cwd:
                 self._cwd = new_cwd
+                end_cwd = new_cwd
+            elif self._cwd is not None and not os.path.isdir(self._cwd):
+                # The command ran but left no usable cwd behind (typically it
+                # removed its own directory, so `pwd -P` wrote nothing). Keep
+                # the old value only while it still exists; otherwise the next
+                # call would be spawned in a dead directory.
+                self._cwd = None
+                # It did run in the directory it started in, so from the
+                # model's point of view nothing moved on this command; the
+                # next one reports the fallback.
+                end_cwd = start_cwd
+                # The command's own last step made its directory disappear:
+                # say so now, while the model can still act on it, naming
+                # where the next command will run instead.
+                if fallback_from is None and not os.path.isdir(start_cwd):
+                    fallback_from = start_cwd
+                    end_cwd = self._effective_cwd()
+            else:
+                end_cwd = self._cwd
+        else:
+            # No cwd capture (fallback shell): the relay is unchanged.
+            end_cwd = start_cwd
 
         output = _decode_process_output(stdout)
-        header = f"[exit code: {proc.returncode}]\n"
+        header = _result_header(proc.returncode, start_cwd, end_cwd, fallback_from)
 
         if len(output) <= max_output_length:
             return header + (output if output else "(no output)")
