@@ -3,6 +3,7 @@ import locale
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -59,8 +60,82 @@ def _windows_slash_path(path: str) -> str:
     return os.path.abspath(path).replace("\\", "/")
 
 
-def _bash_to_windows_slash_path(path: str) -> str:
-    """Convert Git Bash path output to Windows drive-slash form."""
+# Git Bash's `cygpath`, resolved once. None when it is not on PATH (a Git Bash
+# without it, or a non-Windows host). Tests patch this to exercise the
+# "cygpath unavailable" branch.
+_cygpath: str | None = None
+_cygpath_resolved = False
+
+
+def _resolve_cygpath() -> str | None:
+    """Locate `cygpath` on the first call and remember the answer.
+
+    Resolved lazily so importing the module never touches the filesystem, and
+    cached so the per-command hot path does not fork `which` every time. A
+    missing cygpath is cached too: this is a per-process fact, not something
+    that changes between two bash calls.
+    """
+    global _cygpath, _cygpath_resolved
+    if not _cygpath_resolved:
+        _cygpath = shutil.which("cygpath")
+        _cygpath_resolved = True
+    return _cygpath
+
+
+def _msys_to_windows_path(path: str) -> str | None:
+    """Translate an MSYS path via Git Bash's own mount table, or return None.
+
+    `cygpath -w` is the only authority on what `/tmp` or `/usr/share` mean on
+    this host. Guessing instead would invent a path under whatever drive the
+    backend happens to sit on (`/tmp` -> `D:/tmp`), and when that invented path
+    exists the tool would accept it as the command's real directory.
+
+    Returns the Windows path in drive-slash form (`C:/...`, or `//host/share`
+    for a UNC), or None when the path cannot be translated: no cygpath, a
+    timeout, a non-zero exit, or output that is not an absolute Windows path
+    (e.g. `/proc/self`, which has no Windows spelling). None means "keep the
+    previous cwd", never a guess.
+    """
+    cygpath = _resolve_cygpath()
+    if not cygpath:
+        return None
+    try:
+        proc = subprocess.run(
+            [cygpath, "-w", path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    windows = proc.stdout.strip().replace("\\", "/")
+    if not re.match(r"^(?:[A-Za-z]:/|//[^/]+/)", windows):
+        return None
+    return windows
+
+
+def _bash_to_windows_slash_path(path: str) -> str | None:
+    """Convert Git Bash path output to Windows drive-slash form.
+
+    Three shapes of input, checked cheapest first:
+
+    1. Already `D:/...` or `D:\\...`: normalized and returned as is. This is
+       the hot path — every relayed cwd the tool itself produced comes back
+       in this form.
+    2. `/c/...`, `/d/Projects/...`: an MSYS drive mount. The mapping is fixed
+       by Git Bash (`/x` <-> `X:/`), so no cygpath call is needed.
+    3. Anything else under `/` (`/tmp`, `/usr/share`, ...): a mount that only
+       Git Bash's mount table knows. Passed to `cygpath -w`; when that fails
+       the answer is None rather than a guess, and the caller leaves the
+       relayed cwd alone.
+
+    On non-Windows hosts the input is already a native path and is returned
+    unchanged (case 1 and 2 cannot match a POSIX path whose first segment is
+    longer than one letter; a real `/c/` directory on Linux would be rewritten
+    to `C:/`, which predates this change).
+    """
     if os.name != "nt":
         return path
     normalized = path.replace("\\", "/")
@@ -72,7 +147,7 @@ def _bash_to_windows_slash_path(path: str) -> str:
     if msys_root:
         drive, remainder = msys_root.groups()
         return f"{drive.upper()}:/{remainder or ''}"
-    return _windows_slash_path(path)
+    return _msys_to_windows_path(normalized)
 
 
 def _same_dir(a: str | None, b: str | None) -> bool:
@@ -164,9 +239,16 @@ def _read_cwd_file(cwd_file: str) -> str | None:
             os.remove(cwd_file)
         except OSError:
             pass
-    value = _bash_to_windows_slash_path(value)
-    if value and os.path.isdir(value):
-        return value
+    # None here means "this path cannot be translated" (no cygpath, or one
+    # that refused the path). That is deliberate: rather than invent a
+    # Windows path that may happen to exist, return None so the caller keeps
+    # the previous cwd and the next command runs where the model last saw
+    # itself, instead of somewhere unrelated.
+    translated = _bash_to_windows_slash_path(value)
+    if translated is None:
+        return None
+    if os.path.isdir(translated):
+        return translated
     return None
 
 

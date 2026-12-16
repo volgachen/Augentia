@@ -21,11 +21,15 @@ Covers:
   7. the result's first line: `[cwd: ...]` when a command changed directory,
      a one-time `[工作目录 X 不存在，已切回 Y]` when it fell back, nothing
      when neither happened (also on the truncation path)
+  8. a `pwd -P` outside the drive mounts (`/tmp`, `/usr/share`) is translated
+     by `cygpath`, not guessed from the backend's drive; when cygpath is
+     unavailable or refuses the path, the relayed cwd is left untouched
 """
 import asyncio
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -55,9 +59,12 @@ def norm(path: str) -> str:
     `/tmp/...` (converted by the tool's own helper), Windows 8.3 short user
     names like `ZHIYAN~1.CHE` (expanded by realpath), and plain drive paths.
     """
-    return os.path.normcase(
-        os.path.realpath(bash_module._bash_to_windows_slash_path(str(path))).replace("\\", "/")
-    )
+    converted = bash_module._bash_to_windows_slash_path(str(path))
+    if converted is None:
+        # Only reachable if a test feeds a path cygpath cannot translate;
+        # nothing in this script does, so make the mistake loud.
+        raise ValueError(f"norm() got an untranslatable path: {path!r}")
+    return os.path.normcase(os.path.realpath(converted).replace("\\", "/"))
 
 
 def pwd_of(result: str) -> str:
@@ -364,9 +371,154 @@ async def test_truncated_keeps_cwd_note() -> None:
     shutil.rmtree(root_of(wd), ignore_errors=True)
 
 
+def _cygpath_w(path: str) -> str | None:
+    """`cygpath -w path` with forward slashes, as this script's reference.
+
+    Called directly (not through the module under test) so a bug in
+    _msys_to_windows_path cannot make the expected value agree with it.
+    None when cygpath is not on PATH; the /tmp check is then skipped, but the
+    "do not guess" checks below still run, because they must hold either way.
+    """
+    cygpath = shutil.which("cygpath")
+    if not cygpath:
+        return None
+    proc = subprocess.run([cygpath, "-w", path], capture_output=True, text=True, timeout=5)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip().replace("\\", "/")
+
+
+async def test_cygpath_translation() -> None:
+    section("8. non-drive paths go through cygpath; no cygpath, no guess")
+    if os.name != "nt":
+        info("not Windows: the converter is a passthrough here, skipping")
+        return
+
+    convert = bash_module._bash_to_windows_slash_path
+
+    # 8a. The drive forms are untouched and cost no subprocess.
+    check(convert("/d/Projects/x") == "D:/Projects/x",
+          f"/d/Projects/x -> D:/Projects/x (got {convert('/d/Projects/x')!r})")
+    check(convert("/c/Users/x") == "C:/Users/x",
+          f"/c/Users/x -> C:/Users/x (got {convert('/c/Users/x')!r})")
+    check(convert("D:/x") == "D:/x", f"D:/x -> D:/x (got {convert('D:/x')!r})")
+    check(convert("d:\\x") == "D:/x", f"d:\\x -> D:/x (got {convert('d:\\x')!r})")
+
+    # 8b. The bullseye: /tmp must be what Git Bash says it is, and must not be
+    # the backend drive with /tmp bolted on. Before the fix this returned
+    # D:/tmp — which exists on this host, so the tool would have accepted it.
+    expected_tmp = _cygpath_w("/tmp")
+    if expected_tmp is None:
+        info("cygpath not found on PATH; the /tmp equality check is skipped")
+    else:
+        got = convert("/tmp")
+        check(got == expected_tmp, f"/tmp -> cygpath's answer {expected_tmp} (got {got!r})")
+        check(got is not None and norm(got) == norm(expected_tmp),
+              f"/tmp resolves to the same place cygpath names (got {got!r})")
+    guessed = convert("/tmp")
+    check(guessed != "D:/tmp",
+          f"/tmp is not mapped onto the backend drive (got {guessed!r})")
+
+    # 8c. cygpath unavailable -> None, never a guess. _resolve_cygpath is
+    # patched (the cached lookup), not shutil.which, so the test does not
+    # depend on which of the two the implementation calls.
+    real_resolve = bash_module._resolve_cygpath
+    real_which = shutil.which
+    bash_module._resolve_cygpath = lambda: None
+    bash_module.shutil.which = lambda *_a, **_k: None
+    try:
+        for posix in ("/usr/share", "/tmp", "/home/me"):
+            got = convert(posix)
+            check(got is None, f"no cygpath: {posix} -> None (got {got!r})")
+            # What the old code would have produced: the backend drive + path.
+            old_guess = os.path.abspath(posix).replace("\\", "/")
+            check(got != old_guess, f"no cygpath: {posix} is not guessed as {old_guess} (got {got!r})")
+        check(convert("/d/Projects/x") == "D:/Projects/x" and convert("/c/Users/x") == "C:/Users/x",
+              "no cygpath: the drive forms still convert (they need no cygpath)")
+    finally:
+        bash_module._resolve_cygpath = real_resolve
+        bash_module.shutil.which = real_which
+
+    # 8d. cygpath present but refusing the path (no Windows spelling) -> None.
+    expected_proc = _cygpath_w("/proc/self")
+    if expected_proc is not None and re.match(r"^[A-Za-z]:/", expected_proc):
+        info("cygpath maps /proc/self onto a drive here; the refusal check is skipped")
+    else:
+        got = convert("/proc/self")
+        check(got is None, f"a path cygpath cannot spell in Windows -> None (got {got!r})")
+
+    # 8e. cygpath that fails (non-zero exit / crash / timeout) -> None.
+    class _Refuser:
+        returncode = 1
+        stdout = "C:/should-not-be-used\n"
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class _Crasher:
+        def __init__(self, *args, **kwargs):
+            raise OSError("cannot spawn cygpath")
+
+    class _Hanger:
+        def __init__(self, *args, **kwargs):
+            raise subprocess.TimeoutExpired(args[0] if args else "cygpath", 5)
+
+    real_run = bash_module.subprocess.run
+    real_resolve = bash_module._resolve_cygpath
+    bash_module._resolve_cygpath = lambda: "cygpath"
+    try:
+        for stub, label in ((_Refuser, "non-zero exit"), (_Crasher, "OSError"), (_Hanger, "timeout")):
+            bash_module.subprocess.run = stub
+            got = convert("/usr/share")
+            check(got is None, f"cygpath {label} -> None (got {got!r})")
+    finally:
+        bash_module.subprocess.run = real_run
+        bash_module._resolve_cygpath = real_resolve
+
+    # 8f. End to end: a command whose captured cwd cannot be translated leaves
+    # the relayed cwd alone. The real bash run is kept (the side file is
+    # written by the real wrapper) and only its content is swapped for an
+    # untranslatable value, so no real `cd /usr/share` is ever executed.
+    wd, sub = make_temp_dirs()
+    tool = new_tool(wd)
+    r = await run(tool, "cd sub && pwd -P")
+    check(pwd_of(r) == norm(sub) and tool._cwd is not None and norm(tool._cwd) == norm(sub),
+          f"8f setup: relay holds sub (got _cwd={tool._cwd!r})")
+
+    real_read = bash_module._read_cwd_file
+    seen: list[str] = []
+
+    def stub_read(cwd_file: str) -> str | None:
+        seen.append(cwd_file)
+        with open(cwd_file, "w", encoding="utf-8") as f:
+            f.write("/proc/self\n")
+        return real_read(cwd_file)
+
+    bash_module._read_cwd_file = stub_read
+    try:
+        r = await run(tool, "echo stayed && pwd -P")
+    finally:
+        bash_module._read_cwd_file = real_read
+    check(len(seen) == 1 and all(not os.path.exists(p) for p in seen),
+          f"8f: the side file was read and cleaned up (got {seen})")
+    check("[exit code: 0]" in r and "stayed" in r, f"8f: command ran normally (got {first_line(r)!r})")
+    check(tool._cwd is not None and norm(tool._cwd) == norm(sub),
+          f"8f: an untranslatable cwd leaves _cwd unchanged (got {tool._cwd!r})")
+    # This command did run in sub, so from the model's point of view nothing
+    # moved: no [cwd:] and no fallback note on this result.
+    check(cwd_note(r) == "" and fallback_note(r) == "",
+          f"8f: no cwd note for a command that did not move (got {first_line(r)!r})")
+    r = await run(tool, "pwd -P")
+    check(pwd_of(r) == norm(sub), f"8f: the next command still runs in sub (got {pwd_of(r)})")
+    check(first_line(r) == "[exit code: 0]",
+          f"8f: and the one after reports a plain exit code (got {first_line(r)!r})")
+    shutil.rmtree(root_of(wd), ignore_errors=True)
+
+
 async def main() -> int:
     for func in (test_original_bug, test_working_dir_deleted, test_normal_relay,
-                 test_background, test_spawn_oserror, test_truncated_keeps_cwd_note):
+                 test_background, test_spawn_oserror, test_truncated_keeps_cwd_note,
+                 test_cygpath_translation):
         await func()
     if FAILURES:
         print(f"\n{len(FAILURES)} CHECK(S) FAILED")
