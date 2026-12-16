@@ -14,6 +14,7 @@ endpoint.
     steward__show_tool_calls            one turn's (or one step's) tool calls
     steward__send_message               send a message to a session
     steward__stop_session               stop a session's running/queued turns
+    steward__close_session              close a session for good (needs a handover doc)
 
 Turn indexing is deliberately 1-based over *user input* only: summaries the
 engine wrote, and tool output, never shift the number you used last time.
@@ -22,7 +23,9 @@ engine wrote, and tool output, never shift the number you used last time.
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
+from urllib.parse import quote
 
 from app.plugins.sdk import Plugin, ToolContext, tool
 
@@ -50,6 +53,10 @@ _ID_PROP = {
 }
 
 _MAX_TURN_CHARS = 20000
+
+# A close cancels whatever the session is doing outright, so close_session
+# refuses these and asks for stop_session first.
+_BUSY_STATUSES = frozenset({"RUNNING", "INITIALIZING", "COMPRESSING", "WAITING_CONFIRM"})
 
 
 def _as_int(value, name: str) -> int:
@@ -632,3 +639,107 @@ class StewardPlugin(Plugin):
         if dropped:
             parts.append(f"dropped {dropped} queued turn(s)")
         return (f"{sid} on {ep.name}: " + ", ".join(parts) + f"; status now {status}.")
+
+    @tool(
+        "close_session",
+        description=(
+            "Close (soft-delete) a session: it stops taking work for good. "
+            "Closing is IRREVERSIBLE. Afterwards every read of it — session_status, "
+            "get_last_message, show_tool_calls, list_subagents, list_sessions — "
+            "answers 404, exactly as if it had never existed. The backend keeps "
+            "the rows but exposes no way to read them, so the handover document "
+            "is the only record left of what the session did.\n\n"
+            "Think of it as a resignation: before you call this, have the session "
+            "write a handover document (send_message), read it yourself, and only "
+            "then close. `handover_path` must point at that document on THIS "
+            "machine (the orchestrator's side), even for a remote `endpoint`.\n\n"
+            "Refused, and nothing is closed, when: the session does not exist or "
+            "is already closed; its status is RUNNING, INITIALIZING, COMPRESSING "
+            "or WAITING_CONFIRM (stop it first and wait); it still has open "
+            "child sessions (their ids and titles are listed — close or hand "
+            "those over first); the handover file is missing or empty; or the "
+            "target is the calling session itself.\n\n"
+            "Answer: the closed session's id and title, its status just before "
+            "closing, and the handover path. Put that path in sessions.md."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                **_ENDPOINT_PROPS,
+                **_ID_PROP,
+                "handover_path": {
+                    "type": "string",
+                    "description": "Absolute path of the handover document for this "
+                                   "session, on this machine. It must already exist "
+                                   "and be non-empty; closing is refused otherwise.",
+                },
+            },
+            "required": ["session_id", "handover_path"],
+            "additionalProperties": False,
+        },
+        requires_approval=True,
+    )
+    async def close_session(self, ctx: ToolContext, session_id: str, handover_path: str,
+                            endpoint: str | None = None, base_url: str | None = None) -> str:
+        if not (session_id or "").strip():
+            return "Error: session_id must not be empty."
+        client, ep, error = _target(ctx, endpoint, base_url)
+        if error:
+            return error
+
+        # a. The session must exist and be open. resolve_session_id only ever
+        #    looks at GET /sessions, which leaves closed sessions out, so a
+        #    closed id fails here with the same 404 as an unknown one.
+        try:
+            sid = await client.resolve_session_id(ep, session_id)
+            session = await client.session(ep, sid)
+        except ApiError as e:
+            return f"Error: {e}"
+
+        # e. Not the caller itself. Checked before anything else that would
+        #    let a session talk itself into closing the one that runs it.
+        if ctx.session_id and sid == ctx.session_id:
+            return (f"Error: {sid} is the calling session; a session cannot close itself.")
+
+        # b. Not busy. A close cancels a running turn outright (the single
+        #    DELETE does not skip busy sessions the way /close-before does),
+        #    so busy means: stop it first, let it settle, then close.
+        status = str(session.get("status") or "?")
+        if status in _BUSY_STATUSES:
+            return (f"Error: {sid} ({session.get('title') or 'untitled'}) is {status}; "
+                    "closing it now would cancel the turn it is in. Stop it with "
+                    "stop_session, wait until it is WAITING_USER or COMPLETED, then close.")
+
+        # c. No open child sessions. Closing does not cascade: the children
+        #    would stay alive with a parent_session_id pointing at a closed
+        #    session, and nothing would show they belong together any more.
+        rows = await client.sessions(ep)
+        children = [r for r in rows if r.get("parent_session_id") == sid]
+        if children:
+            listing = "\n".join(
+                f"  - {r.get('id')}  {r.get('title') or 'untitled'}  ({r.get('status')})"
+                for r in children)
+            return (f"Error: {sid} ({session.get('title') or 'untitled'}) still has "
+                    f"{len(children)} open child session(s); close or hand those over "
+                    f"first. Closing does not cascade.\n{listing}")
+
+        # d. The handover document must exist and be non-empty. Checked on this
+        #    machine whatever the endpoint: the document lives on the
+        #    orchestrator's side, not the backend's.
+        if not os.path.isabs(handover_path):
+            return (f"Error: handover_path must be absolute, got {handover_path!r}.")
+        if not os.path.isfile(handover_path):
+            return (f"Error: handover document not found: {handover_path}. Have the session "
+                    "write it (send_message) and read it before closing.")
+        if os.path.getsize(handover_path) == 0:
+            return f"Error: handover document is empty: {handover_path}."
+
+        try:
+            await client.delete(ep, f"/api/v1/sessions/{quote(sid, safe='')}")
+        except ApiError as e:
+            return f"Error: {e}"
+
+        return (f"Closed {sid} on {ep.name}: \"{session.get('title') or 'untitled'}\" "
+                f"(status was {status}); handover at {handover_path}. "
+                "Every read of it returns 404 from now on; the handover document is "
+                "the only record.")

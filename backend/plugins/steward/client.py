@@ -223,6 +223,9 @@ class Client:
     async def post(self, ep: Endpoint, path: str, body: dict) -> Any:
         return await self.request(ep, "POST", path, body)
 
+    async def delete(self, ep: Endpoint, path: str) -> Any:
+        return await self.request(ep, "DELETE", path)
+
     # ---- higher-level reads ----
 
     async def sessions(self, ep: Endpoint) -> list[dict]:

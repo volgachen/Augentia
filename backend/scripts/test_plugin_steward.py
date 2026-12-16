@@ -584,15 +584,15 @@ def test_manifest():
 
     caps = load()["capabilities"]
     names = sorted(spec.name for spec in caps.tools)
-    check(names == ["endpoints", "get_last_message", "get_user_messages", "list_sessions",
-                    "overview", "send_message", "session_status", "show_text_responses",
-                    "show_tool_calls", "stop_session"],
-          f"10 tools declared: {names}")
+    check(names == ["close_session", "endpoints", "get_last_message", "get_user_messages",
+                    "list_sessions", "overview", "send_message", "session_status",
+                    "show_text_responses", "show_tool_calls", "stop_session"],
+          f"11 tools declared: {names}")
     check({s.name for s in caps.tools if s.requires_approval}
-          == {"send_message", "stop_session"},
-          "only the two that change another session need approval")
+          == {"send_message", "stop_session", "close_session"},
+          "only the three that change another session need approval")
     check(not any(s.requires_approval for s in caps.tools
-                  if s.name not in ("send_message", "stop_session")),
+                  if s.name not in ("send_message", "stop_session", "close_session")),
           "every read tool runs without approval")
 
 
