@@ -526,13 +526,8 @@ class StewardPlugin(Plugin):
     @tool(
         "send_message",
         description=(
-            "Send a message to a session on an endpoint. Ask for a status update, "
-            "relay a decision, or request a fix. The message is queued and this "
-            "returns immediately; the target's reply arrives later (poll with "
-            "get_last_message). Your session id is attached, so the target sees "
-            "[from-session:<your id>] and can answer you with session_send.\n\n"
-            "A stopped session is restarted automatically; a session in dispatch "
-            "mode runs the message in a new branch and joins the result back."
+            "Send a message to a session on an endpoint. It will be processed asynchronously. "
+            "Your session id is attached, so the target can answer you with session_send later."
         ),
         parameters={
             "type": "object",
