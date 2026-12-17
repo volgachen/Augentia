@@ -115,6 +115,13 @@ async def main() -> int:
             ok("description does not promise automatic result reporting")
         else:
             fail("description still claims results are POSTed back automatically"); failures += 1
+        # It must also say the true thing: the subagent is told to report
+        # back (session_prompt adds that to its system prompt) but nothing
+        # enforces it, so the caller still polls.
+        if "told" in tool.description and "session_send" in tool.description and "poll" in tool.description:
+            ok("description says: told to report back via session_send, not guaranteed, poll")
+        else:
+            fail("description does not say that reporting is prompted but not guaranteed"); failures += 1
 
         # ---- execute end-to-end (httpx -> in-process app) ----
         section("execute end-to-end (worktree spawn through the router)")

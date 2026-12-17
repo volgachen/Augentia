@@ -33,9 +33,12 @@ class SubagentTool(BaseTool):
         "Launch a new subagent session to handle a complex, multi-step task "
         "in the background. The subagent runs independently — you get back a "
         "session ID immediately and continue your work without waiting.\n\n"
-        "The subagent does NOT report back on its own. Nothing is delivered to "
-        "your session when it finishes: poll it with session_get / "
-        "session_last_messages, or send it a follow-up with session_send.\n\n"
+        "The subagent is told, in its own system prompt, to report back to you "
+        "with session_send when it is done, blocked, or needs a decision — but "
+        "nothing enforces that, and a model may skip it. Do not count on a "
+        "message arriving: poll the session with session_get / "
+        "session_last_messages (or list_subagents), or send it a follow-up "
+        "with session_send.\n\n"
         "You can only launch available agent templates.\n\n"
         "Where it works:\n"
         "- working_dir given: the subagent works there (a relative path resolves "
@@ -233,7 +236,8 @@ class SubagentTool(BaseTool):
         if parent_session_id:
             lines.append(
                 f"  parent_session_id: {parent_session_id} "
-                "(it does NOT report back on its own — poll it or send a follow-up)"
+                "(it is told to report back with session_send, but that is not "
+                "guaranteed — poll it or send it a follow-up)"
             )
         lines.append(f"  agent_id: {agent_id}")
         if isolation == "worktree":
