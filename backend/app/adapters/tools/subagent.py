@@ -33,17 +33,27 @@ class SubagentTool(BaseTool):
         "Launch a new subagent session to handle a complex, multi-step task "
         "in the background. The subagent runs independently — you get back a "
         "session ID immediately and continue your work without waiting.\n\n"
-        "When the subagent finishes, it will POST its results back to your "
-        "session automatically.\n\n"
+        "The subagent is told, in its own system prompt, to report back to you "
+        "with session_send when it is done, blocked, or needs a decision — but "
+        "nothing enforces that, and a model may skip it. Do not count on a "
+        "message arriving: poll the session with session_get / "
+        "session_last_messages (or list_subagents), or send it a follow-up "
+        "with session_send.\n\n"
         "You can only launch available agent templates.\n\n"
+        "Where it works:\n"
+        "- working_dir given: the subagent works there (a relative path resolves "
+        "against your own working directory). The directory must already exist; "
+        "nothing is created for a missing path.\n"
+        "- working_dir omitted: it inherits your working directory, which is "
+        "usually right and is the default.\n\n"
         "Choose isolation=\"worktree\" when the subagent needs its own isolated "
-        "working directory (e.g. for tasks that commit changes you want to "
-        "review and merge separately). This creates a "
-        "real git worktree off your working directory on a new branch "
-        "(subagent/<id>), so the subagent sees your current code and its commits "
-        "land on that branch for you to merge later. If your working directory "
-        "is not a git repo, it falls back to an isolated empty directory. Omit "
-        "isolation to share the parent context."
+        "copy of the code (e.g. for tasks that commit changes you want to "
+        "review and merge separately). This creates a real git worktree on a "
+        "new branch (subagent/<id>), based on working_dir (or on your working "
+        "directory when that is omitted), so the subagent sees the current code "
+        "and its commits land on that branch for you to merge later. If the "
+        "source is not a git repo, it falls back to an isolated empty "
+        "directory. Omit isolation to share the same directory."
     )
 
     def parameters_schema(self) -> dict:
@@ -69,16 +79,25 @@ class SubagentTool(BaseTool):
                     "type": "string",
                     "description": "Short label (3-5 words) describing the task, for logging.",
                 },
+                "working_dir": {
+                    "type": "string",
+                    "description": (
+                        "Directory the subagent works in. Must already exist. "
+                        "A relative path resolves against the caller's working "
+                        "directory. Omit to inherit the caller's working "
+                        "directory (the usual choice). With isolation='worktree' "
+                        "this is the source the worktree is made from."
+                    ),
+                },
                 "isolation": {
                     "type": "string",
                     "description": (
-                        "'worktree' creates a git worktree off your working "
-                        "directory on a new branch (subagent/<id>) so the "
-                        "subagent sees your current code and commits there. Falls "
-                        "back to an isolated empty directory under the worktree "
-                        "root if your working directory is not a git repo. Omit to "
-                        "run without filesystem isolation (tool-use agents don't "
-                        "need it)."
+                        "'worktree' creates a git worktree on a new branch "
+                        "(subagent/<id>) based on working_dir (or the caller's "
+                        "working directory), so the subagent sees the current "
+                        "code and commits there. Falls back to an isolated empty "
+                        "directory when the source is not a git repo. Omit to "
+                        "run in the same directory."
                     ),
                     "enum": ["worktree"],
                 },
@@ -93,6 +112,7 @@ class SubagentTool(BaseTool):
         task: str,
         description: str | None = None,
         isolation: str | None = None,
+        working_dir: str | None = None,
     ) -> str:
         parent_session_id = self.session_id
         gateway_url = os.getenv("GATEWAY_URL", "http://localhost:12598")
@@ -103,21 +123,28 @@ class SubagentTool(BaseTool):
         if parent_session_id:
             body["parent_session_id"] = parent_session_id
 
-        # The parent's working dir anchors the git worktree when isolation is
-        # requested; nothing else needs it.
-        parent_dir = await self._parent_working_dir(base, parent_session_id)
+        # Where the subagent works: an explicit working_dir, else the caller's.
+        # Resolved before anything is created, so a bad path costs no session.
+        source_dir, error = self._resolve_working_dir(working_dir)
+        if error:
+            return error
+        if source_dir is None:
+            # No explicit dir and the caller has none either: fall back to the
+            # parent session's (kept for callers that only pass an id).
+            source_dir = await self._parent_working_dir(base, parent_session_id)
 
         work_dir: str | None = None
         branch: str | None = None
         if isolation == "worktree":
-            work_dir, branch = await self._make_worktree(parent_dir)
+            work_dir, branch = await self._make_worktree(source_dir)
             body["source_dir"] = work_dir
             body["create_mode"] = "use_existing_directory"
             logger.info(
-                "worktree isolation: work_dir=%s branch=%s", work_dir, branch
+                "worktree isolation: base=%s work_dir=%s branch=%s",
+                source_dir, work_dir, branch,
             )
-        elif parent_dir:
-            body["source_dir"] = parent_dir
+        elif source_dir:
+            body["source_dir"] = source_dir
             body["create_mode"] = "use_existing_directory"
 
         label = description or f"subagent:{agent_id}"
@@ -209,7 +236,8 @@ class SubagentTool(BaseTool):
         if parent_session_id:
             lines.append(
                 f"  parent_session_id: {parent_session_id} "
-                "(results will be reported back to you when done)"
+                "(it is told to report back with session_send, but that is not "
+                "guaranteed — poll it or send it a follow-up)"
             )
         lines.append(f"  agent_id: {agent_id}")
         if isolation == "worktree":
@@ -217,13 +245,18 @@ class SubagentTool(BaseTool):
                 lines.append(f"  isolation: worktree (git, branch={branch})")
             else:
                 lines.append(
-                    "  isolation: worktree (scratch dir — working directory is "
-                    "not a git repo)"
+                    "  isolation: worktree (scratch dir — the source directory "
+                    "is not a git repo)"
                 )
         elif isolation:
             lines.append(f"  isolation: {isolation}")
         if work_dir:
             lines.append(f"  working_dir: {work_dir}")
+        elif source_dir:
+            lines.append(
+                f"  working_dir: {source_dir}"
+                + (" (inherited)" if not working_dir else "")
+            )
         lines.append("")
         if branch:
             lines.append(
@@ -235,6 +268,31 @@ class SubagentTool(BaseTool):
         lines.append(f"Send follow-up: POST {base}/api/v1/sessions/{new_id}/messages")
 
         return "\n".join(lines)
+
+    def _resolve_working_dir(self, working_dir: str | None) -> tuple[str | None, str | None]:
+        """(absolute existing directory or None, error text or None).
+
+        A relative path resolves against the caller's own working directory, so
+        an agent can say "the sibling repo next to me" without knowing absolute
+        paths. A missing directory is refused here rather than left to the
+        gateway: the model gets a message it can act on, and no session is
+        created for a typo.
+        """
+        if not working_dir or not str(working_dir).strip():
+            return None, None
+        raw = os.path.expanduser(str(working_dir).strip())
+        base = self.working_dir
+        relative = not os.path.isabs(raw)
+        if relative and base:
+            raw = os.path.join(base, raw)
+        path = os.path.abspath(raw)
+        if not os.path.isdir(path):
+            hint = f" (resolved against your working directory {base})" if relative and base else ""
+            return None, (
+                f"Error: working_dir does not exist: {path}{hint}. "
+                "Pass an existing directory, or omit working_dir to inherit yours."
+            )
+        return path, None
 
     @staticmethod
     def _format_create_error(
