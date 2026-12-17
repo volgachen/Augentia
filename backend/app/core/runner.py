@@ -170,6 +170,73 @@ class SessionRunner:
                 await turn_task
         self._pending_confirms.clear()
 
+    async def interrupt(self) -> dict:
+        """Stop this session's work: the running turn and/or queued turns.
+
+        The WS ``{"cancel": true}`` frame only cancels the turn that is
+        running right now, because a person at the console can see that turn
+        and nothing else. An agent steering another session from outside
+        cannot see which of the queued messages is the one to keep, so this
+        drops the queue too: "stop" from a steward means the session is idle
+        when it returns, not "one turn later".
+
+        Compressions and between-turns jobs stay queued: they must run for
+        the history to stay consistent, and they do not run a model turn.
+
+        Returns {"cancelled": bool, "dropped": int, "status": str}.
+        """
+        dropped = 0
+        kept: list[_InboxItem] = []
+        while not self._inbox.empty():
+            try:
+                item = self._inbox.get_nowait()
+            except asyncio.QueueEmpty:  # pragma: no cover — raced with the loop
+                break
+            if item.job is None and item.compress_result is None:
+                dropped += 1
+            else:
+                kept.append(item)
+        cancelled = self._turn_task is not None and not self._turn_task.done()
+        for item in kept:
+            self._inbox.put_nowait(item)
+
+        await self.cancel_turn()
+        # A status left at RUNNING (or blocked on a confirm) with nothing
+        # actually running is a lie the caller would read as "still working",
+        # which is the opposite of what it asked for. Nothing of this session
+        # is running any more, so settle it to idle. A status that is already
+        # idle (WAITING_USER, ERROR, ...) is left as it is.
+        if cancelled or dropped or await self._is_stale_busy():
+            # The loop may still be finishing the cancelled turn; make the
+            # stored status sure to read idle whatever it settles on.
+            try:
+                await self._db.update_session_status(
+                    self._session_id, SessionStatus.WAITING_USER)
+            except Exception:
+                logger.exception("failed to mark session idle after interrupt session=%s",
+                                 self._session_id)
+        try:
+            status = (await self._db.get_session(self._session_id)).status.value
+        except Exception:
+            status = "?"
+        logger.info("interrupt session=%s cancelled=%s dropped=%d status=%s",
+                    self._session_id, cancelled, dropped, status)
+        return {"cancelled": cancelled, "dropped": dropped, "status": status}
+
+    async def _is_stale_busy(self) -> bool:
+        """The stored status says work is happening but nothing here is running.
+
+        Only the statuses that claim activity count: a stale RUNNING or
+        WAITING_CONFIRM after a crash or a backend restart. Idle ones
+        (WAITING_USER, ERROR, COMPLETED, INITIALIZING) are not stale.
+        """
+        try:
+            session = await self._db.get_session(self._session_id)
+        except Exception:
+            return False
+        return session.status in (SessionStatus.RUNNING, SessionStatus.WAITING_CONFIRM,
+                                  SessionStatus.COMPRESSING)
+
     async def resolve_decision(self, call_id: str, approved: bool, supplementary_msg: str = "") -> None:
         # Routed from a WS client's approve/deny frame. This resolves the adapter's
         # Future first. If a supplementary message is provided, we queue it as a
