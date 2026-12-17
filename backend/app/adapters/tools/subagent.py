@@ -1,8 +1,6 @@
-import asyncio
 import json
 import logging
 import os
-import uuid
 import httpx
 
 from app.auth import internal_auth_headers
@@ -14,46 +12,14 @@ logger = logging.getLogger("augentia.tool.subagent")
 _CREATE_SESSION_TIMEOUT = 30
 _POST_MESSAGE_TIMEOUT = 15
 _GET_SESSION_TIMEOUT = 15
-_GIT_TIMEOUT = 30
-
-
-def _worktree_root() -> str:
-    # AUGENTIA_WORKTREE_ROOT lets operators relocate subagent worktrees
-    # globally. Resolved at call time (not import) so the env var stays mutable.
-    default = os.path.join(
-        os.path.dirname(__file__), "..", "..", "..", "tmp", "sessions"
-    )
-    return os.getenv("AUGENTIA_WORKTREE_ROOT", default)
 
 
 @register_tool
 class SubagentTool(BaseTool):
     name = "subagent"
     description = (
-        "Launch a new subagent session to handle a complex, multi-step task "
-        "in the background. The subagent runs independently — you get back a "
-        "session ID immediately and continue your work without waiting.\n\n"
-        "The subagent is told, in its own system prompt, to report back to you "
-        "with session_send when it is done, blocked, or needs a decision — but "
-        "nothing enforces that, and a model may skip it. Do not count on a "
-        "message arriving: poll the session with session_get / "
-        "session_last_messages (or list_subagents), or send it a follow-up "
-        "with session_send.\n\n"
-        "You can only launch available agent templates.\n\n"
-        "Where it works:\n"
-        "- working_dir given: the subagent works there (a relative path resolves "
-        "against your own working directory). The directory must already exist; "
-        "nothing is created for a missing path.\n"
-        "- working_dir omitted: it inherits your working directory, which is "
-        "usually right and is the default.\n\n"
-        "Choose isolation=\"worktree\" when the subagent needs its own isolated "
-        "copy of the code (e.g. for tasks that commit changes you want to "
-        "review and merge separately). This creates a real git worktree on a "
-        "new branch (subagent/<id>), based on working_dir (or on your working "
-        "directory when that is omitted), so the subagent sees the current code "
-        "and its commits land on that branch for you to merge later. If the "
-        "source is not a git repo, it falls back to an isolated empty "
-        "directory. Omit isolation to share the same directory."
+        "Launch a new subagent session to handle a task in the background. The subagent runs independently — "
+        "you get back a session ID immediately and continue your work without waiting."
     )
 
     def parameters_schema(self) -> dict:
@@ -85,21 +51,8 @@ class SubagentTool(BaseTool):
                         "Directory the subagent works in. Must already exist. "
                         "A relative path resolves against the caller's working "
                         "directory. Omit to inherit the caller's working "
-                        "directory (the usual choice). With isolation='worktree' "
-                        "this is the source the worktree is made from."
+                        "directory (the usual choice)."
                     ),
-                },
-                "isolation": {
-                    "type": "string",
-                    "description": (
-                        "'worktree' creates a git worktree on a new branch "
-                        "(subagent/<id>) based on working_dir (or the caller's "
-                        "working directory), so the subagent sees the current "
-                        "code and commits there. Falls back to an isolated empty "
-                        "directory when the source is not a git repo. Omit to "
-                        "run in the same directory."
-                    ),
-                    "enum": ["worktree"],
                 },
             },
             "required": ["agent_id", "task"],
@@ -111,7 +64,6 @@ class SubagentTool(BaseTool):
         agent_id: str,
         task: str,
         description: str | None = None,
-        isolation: str | None = None,
         working_dir: str | None = None,
     ) -> str:
         parent_session_id = self.session_id
@@ -133,17 +85,7 @@ class SubagentTool(BaseTool):
             # parent session's (kept for callers that only pass an id).
             source_dir = await self._parent_working_dir(base, parent_session_id)
 
-        work_dir: str | None = None
-        branch: str | None = None
-        if isolation == "worktree":
-            work_dir, branch = await self._make_worktree(source_dir)
-            body["source_dir"] = work_dir
-            body["create_mode"] = "use_existing_directory"
-            logger.info(
-                "worktree isolation: base=%s work_dir=%s branch=%s",
-                source_dir, work_dir, branch,
-            )
-        elif source_dir:
+        if source_dir:
             body["source_dir"] = source_dir
             body["create_mode"] = "use_existing_directory"
 
@@ -153,8 +95,8 @@ class SubagentTool(BaseTool):
         # label). Falls back to the same string used for logging.
         body["title"] = label
         logger.info(
-            "launching %s agent=%s parent=%s isolation=%s",
-            label, agent_id, parent_session_id, isolation or "none",
+            "launching %s agent=%s parent=%s",
+            label, agent_id, parent_session_id,
         )
 
         # ---- 1) Create the session ----
@@ -233,39 +175,8 @@ class SubagentTool(BaseTool):
             f"Subagent launched: {label}",
             f"  session_id: {new_id}",
         ]
-        if parent_session_id:
-            lines.append(
-                f"  parent_session_id: {parent_session_id} "
-                "(it is told to report back with session_send, but that is not "
-                "guaranteed — poll it or send it a follow-up)"
-            )
-        lines.append(f"  agent_id: {agent_id}")
-        if isolation == "worktree":
-            if branch:
-                lines.append(f"  isolation: worktree (git, branch={branch})")
-            else:
-                lines.append(
-                    "  isolation: worktree (scratch dir — the source directory "
-                    "is not a git repo)"
-                )
-        elif isolation:
-            lines.append(f"  isolation: {isolation}")
-        if work_dir:
-            lines.append(f"  working_dir: {work_dir}")
-        elif source_dir:
-            lines.append(
-                f"  working_dir: {source_dir}"
-                + (" (inherited)" if not working_dir else "")
-            )
-        lines.append("")
-        if branch:
-            lines.append(
-                f"The subagent's commits land on branch '{branch}'. When it's "
-                f"done, run `git merge {branch}` in your working directory to "
-                "integrate them."
-            )
-        lines.append(f"Check progress: GET {base}/api/v1/sessions/{new_id}")
-        lines.append(f"Send follow-up: POST {base}/api/v1/sessions/{new_id}/messages")
+        if source_dir:
+            lines.append(f"  working_dir: {source_dir}")
 
         return "\n".join(lines)
 
@@ -316,35 +227,6 @@ class SubagentTool(BaseTool):
         logger.error("create session failed status=%d body=%s", resp.status_code, detail)
         return f"Error: Gateway returned {resp.status_code}: {detail}"
 
-    async def _make_worktree(
-        self, parent_dir: str | None
-    ) -> tuple[str, str | None]:
-        # Returns (work_dir, branch). branch is non-None only when we built a
-        # real git worktree; otherwise we fall back to an empty scratch dir and
-        # branch is None. work_dir always ends up created on disk (by git for
-        # the worktree case, by os.makedirs for the fallback).
-        short_id = uuid.uuid4().hex[:8]
-        work_dir = os.path.abspath(os.path.join(_worktree_root(), short_id))
-
-        if parent_dir and await self._is_git_repo(parent_dir):
-            branch = f"subagent/{short_id}"
-            # base = parent's current HEAD: the subagent continues from the
-            # parent's working state, not from a remote ref. git creates work_dir.
-            ok = await self._run_git(
-                parent_dir,
-                "worktree", "add", "-b", branch, work_dir, "HEAD",
-            )
-            if ok:
-                return work_dir, branch
-            logger.warning(
-                "git worktree add failed for parent=%s; falling back to scratch dir",
-                parent_dir,
-            )
-
-        # Fallback: isolated empty directory, no git.
-        os.makedirs(work_dir, exist_ok=False)
-        return work_dir, None
-
     async def _parent_working_dir(
         self, base: str, parent_session_id: str | None
     ) -> str | None:
@@ -360,7 +242,7 @@ class SubagentTool(BaseTool):
                 )
         except Exception:
             logger.exception(
-                "failed to fetch parent session %s for worktree", parent_session_id
+                "failed to fetch parent session %s", parent_session_id
             )
             return None
         if resp.status_code != 200:
@@ -369,33 +251,3 @@ class SubagentTool(BaseTool):
             )
             return None
         return resp.json().get("working_dir")
-
-    @staticmethod
-    async def _is_git_repo(path: str) -> bool:
-        return await SubagentTool._run_git(
-            path, "rev-parse", "--is-inside-work-tree"
-        )
-
-    @staticmethod
-    async def _run_git(cwd: str, *args: str) -> bool:
-        # exec (not shell) — no injection surface. Returns True on exit code 0.
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "git", "-C", cwd, *args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=_GIT_TIMEOUT
-            )
-        except (OSError, asyncio.TimeoutError):
-            logger.exception("git %s in %s failed to run", " ".join(args), cwd)
-            return False
-        if proc.returncode != 0:
-            logger.warning(
-                "git %s in %s exited %s: %s",
-                " ".join(args), cwd, proc.returncode,
-                stderr.decode(errors="replace").strip()[:300],
-            )
-            return False
-        return True
