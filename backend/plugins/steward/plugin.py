@@ -574,18 +574,9 @@ class StewardPlugin(Plugin):
     @tool(
         "stop_session",
         description=(
-            "Stop a session's work: cancel the turn that is running and, by "
-            "default, drop the turns queued behind it, so the session is idle "
-            "when this returns. The stopped turn keeps whatever it already "
-            "wrote to disk; the conversation stays valid and the session can be "
-            "given new work right away.\n\n"
-            "Use it when a task is going the wrong way, is stuck, or is no "
-            "longer wanted — not as a way to ask for a status update (that is "
-            "send_message). A stopped turn usually says nothing useful "
-            "afterwards, so say why you stopped it yourself when you report to "
-            "the user.\n\n"
-            "Body of the answer: whether a running turn was cancelled, how many "
-            "queued turns were dropped, and the session's status afterwards."
+            "Stop a session's work: cancel the running turn and, by default, "
+            "drop any queued turns behind it, leaving the session idle and "
+            "ready for new work."
         ),
         parameters={
             "type": "object",
@@ -638,24 +629,10 @@ class StewardPlugin(Plugin):
     @tool(
         "close_session",
         description=(
-            "Close (soft-delete) a session: it stops taking work for good. "
-            "Closing is IRREVERSIBLE. Afterwards every read of it — session_status, "
-            "get_last_message, show_tool_calls, list_subagents, list_sessions — "
-            "answers 404, exactly as if it had never existed. The backend keeps "
-            "the rows but exposes no way to read them, so the handover document "
-            "is the only record left of what the session did.\n\n"
-            "Think of it as a resignation: before you call this, have the session "
-            "write a handover document (send_message), read it yourself, and only "
-            "then close. `handover_path` must point at that document on THIS "
-            "machine (the orchestrator's side), even for a remote `endpoint`.\n\n"
-            "Refused, and nothing is closed, when: the session does not exist or "
-            "is already closed; its status is RUNNING, INITIALIZING, COMPRESSING "
-            "or WAITING_CONFIRM (stop it first and wait); it still has open "
-            "child sessions (their ids and titles are listed — close or hand "
-            "those over first); the handover file is missing or empty; or the "
-            "target is the calling session itself.\n\n"
-            "Answer: the closed session's id and title, its status just before "
-            "closing, and the handover path. Put that path in sessions.md."
+            "Close a session: it stops taking work for good (IRREVERSIBLE). "
+            "Afterwards every read of it answers 404, exactly as if it had never existed. "
+            "The `handover_path` ensures that all relevant information from the session is preserved. "
+            "Ensure the session has written a non-empty handover document and you have reviewed it before closing; closing is refused otherwise."
         ),
         parameters={
             "type": "object",
@@ -665,7 +642,7 @@ class StewardPlugin(Plugin):
                 "handover_path": {
                     "type": "string",
                     "description": "Absolute path of the handover document for this "
-                                   "session, on this machine. It must already exist "
+                                   "session. It must already exist "
                                    "and be non-empty; closing is refused otherwise.",
                 },
             },
