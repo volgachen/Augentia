@@ -23,6 +23,7 @@ Run from backend/:  python -m pytest scripts/test_compressed_edited_summary.py -
 """
 import asyncio
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import _common  # noqa: F401 — sys.path + .env, so app.* is this checkout
@@ -229,3 +230,136 @@ def test_multilevel_edit_chain_then_fold():
     spot = asyncio.run(locate_message(db, "s", v1.id))
     assert spot == {"message_id": v3.id, "role": MessageRole.USER,
                     "expand": [merged.id], "deleted": False}
+
+
+# ---- large sessions: expanding a summary must not scan rows per row ----
+#
+# A session of ~30k rows, half of them under a summary, used to take minutes
+# to expand: compressed_messages called covered_by_ids once per row, and
+# covered_by_ids itself scanned every row for every summary in the chain.
+
+PERF_ROWS = 30_000
+PERF_LIMIT_MS = 200
+
+
+async def _build_large(db, n_rows=PERF_ROWS, n_summaries=100):
+    """A session with nested range summaries, an edit chain on the top one,
+    and n_rows originals split under them (every other row carries
+    compressed_by, as in the reported session)."""
+    agent = await db.create_agent(AgentTemplate(**{**AGENT, "name": "large"}))
+    await db.create_session(agent.id, working_dir=".", session_id="s")
+    meta = {"cagent_name": "range_summary", "replaced_message_ids": [], "since": T0.isoformat()}
+
+    async def add(text, hours, metadata=None):
+        return await db.add_message("s", MessageRole.USER, text,
+                                    created_at=T0 + timedelta(hours=hours), metadata=metadata)
+
+    # Nested merges: S[k] folds in S[k-1] (the earlier summary row is then
+    # covered by the later one, while the rows S[k-1] covered still name it).
+    summaries = []
+    for k in range(n_summaries):
+        row = await add(f"summary {k}", k, dict(meta))
+        if k:
+            await db.soft_delete_messages("s", [summaries[k - 1]], metadata={"compressed_by": row.id})
+        summaries.append(row.id)
+    # An edit chain on the top summary: the pre-edit row's originals keep
+    # naming the pre-edit id.
+    top = await add("top", n_summaries + 1, dict(meta))
+    await db.soft_delete_messages("s", [summaries[-1]], metadata={"compressed_by": top.id})
+    edited = await db.replace_message("s", top.id, "top (edited)", {**meta, "edit_from": top.id})
+
+    originals = []
+    for i in range(n_rows):
+        # Half under the nested summaries, half under the top summary's
+        # pre-edit id; the rest of the rows carry no compressed_by at all.
+        if i % 2:
+            owner = summaries[i % n_summaries] if i % 4 == 1 else top.id
+            row = await add(f"row {i}", n_summaries + 2 + i / 10_000, {"compressed_by": owner})
+        else:
+            row = await add(f"row {i}", n_summaries + 2 + i / 10_000)
+        originals.append(row.id)
+    return edited.id, originals + summaries + [top.id, edited.id]
+
+
+def test_covered_by_ids_is_linear_on_a_large_session():
+    from app.routers.sessions import covered_by_ids
+
+    db = MockMemoryDatabase()
+    top, originals = asyncio.run(_build_large(db))
+    rows = asyncio.run(db.get_messages("s", include_deleted=True))
+    assert len(rows) >= PERF_ROWS
+
+    start = time.perf_counter()
+    covered = covered_by_ids(rows, top)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    # The top summary's own edit chain, the nested summaries and their ids.
+    assert top in covered and len(covered) >= 101
+    assert elapsed_ms < PERF_LIMIT_MS, f"covered_by_ids took {elapsed_ms:.0f} ms"
+
+
+def test_compressed_messages_is_linear_on_a_large_session():
+    db = MockMemoryDatabase()
+    top, originals = asyncio.run(_build_large(db))
+    rows = asyncio.run(db.get_messages("s", include_deleted=True))
+
+    class ReadyRows(MockMemoryDatabase):
+        """get_messages hands out the prepared rows: the mock's deep copy of
+        30k rows (~230 ms) is test-harness cost, not what is being timed."""
+
+        async def get_messages(self, session_id, **kwargs):
+            return rows
+
+    ready = ReadyRows()
+    ready._messages = db._messages
+    start = time.perf_counter()
+    expanded = asyncio.run(compressed_messages(ready, "s", top))
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    # Every row under the top summary (its pre-edit id) plus the nested
+    # summary rows it folded in; nothing from outside that set.
+    ids = {m.id for m in expanded}
+    assert len(expanded) >= PERF_ROWS // 4, len(expanded)
+    assert not ids - set(originals), "a row not under this summary was returned"
+    assert elapsed_ms < PERF_LIMIT_MS, f"compressed_messages took {elapsed_ms:.0f} ms"
+
+
+def test_compressed_endpoint_both_entry_points():
+    """GET /sessions/{id}/messages/{summary}/compressed and the share page's
+    copy both return what a merged summary covers (its own rows and the rows
+    the summary it folded in had covered)."""
+    import _common
+    from fastapi.testclient import TestClient
+
+    _common.use_isolated_state("augentia-covered-")
+    from app.main import app
+    from app.db.deps import get_db
+
+    with TestClient(app) as client:
+        db = get_db()
+
+        async def seed():
+            agent = await db.create_agent(AgentTemplate(**{**AGENT, "name": "http"}))
+            await db.create_session(agent.id, working_dir=".", session_id="s")
+            meta = {"cagent_name": "range_summary", "replaced_message_ids": [], "since": T0.isoformat()}
+
+            async def add(text, metadata=None):
+                return await db.add_message("s", MessageRole.USER, text, metadata=metadata)
+            first = await add("S1", dict(meta))
+            b = await add("B")
+            await db.soft_delete_messages("s", [b.id], metadata={"compressed_by": first.id})
+            merged = await add("MERGED", {**meta, "replaced_message_ids": [first.id]})
+            await db.soft_delete_messages("s", [first.id], metadata={"compressed_by": merged.id})
+            return merged.id, first.id, b.id
+
+        # On the app's loop: the SQLite connection belongs to its thread.
+        merged_id, first_id, b_id = client.portal.call(seed)
+
+        # B under S1, S1 folded into MERGED; rows come back in created_at order.
+        r = client.get(f"/api/v1/sessions/s/messages/{merged_id}/compressed")
+        assert r.status_code == 200, r.text
+        assert {m["id"] for m in r.json()} == {b_id, first_id}, r.text
+
+        r = client.put("/api/v1/sessions/s/share", json={"enabled": True})
+        assert r.status_code == 200, r.text
+        r = client.get(f"/api/v1/share/s/messages/{merged_id}/compressed")
+        assert r.status_code == 200, r.text
+        assert {m["id"] for m in r.json()} == {b_id, first_id}, r.text
