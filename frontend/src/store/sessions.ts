@@ -612,7 +612,14 @@ export const useStore = create<Store>((set, get) => {
           sessions: {
             ...s.sessions,
             [sessionId]: entry
-              ? { ...entry, socket, attentionUnread: false }
+              ? // Drop the stale buffer: after a disconnect this entry still
+                // holds the events from before it, and the backfill below
+                // prepends fresh history to whatever is here. Keeping them
+                // would splice that old copy after the new history (a summary
+                // from days ago appearing under today's messages). From now
+                // until the history lands, this holds only frames the new
+                // socket delivers.
+                { ...entry, events: [], socket, attentionUnread: false }
               // Placeholder until we fetch the record below; status is provisional.
               : {
                   session: {
@@ -652,14 +659,25 @@ export const useStore = create<Store>((set, get) => {
       set((s) => {
         const entry = s.sessions[sessionId];
         if (!entry) return s;
+        // A frame can arrive while the history request is in flight and be
+        // part of that same history once it lands (a message that finished
+        // persisting just as we asked). Drop such duplicates by message_id;
+        // frames without one (streaming deltas, done, error…) are kept.
+        const historyIds = new Set(
+          history.flatMap((e) => (e.message_id ? [e.message_id] : [])),
+        );
+        const liveEvents = entry.events.filter(
+          (e) => !e.message_id || !historyIds.has(e.message_id),
+        );
         return {
           sessions: {
             ...s.sessions,
             [sessionId]: {
               ...entry,
               session: fetchedSession ?? entry.session,
-              // History first, then any events the live socket already delivered.
-              events: [...history, ...entry.events],
+              // History first, then events the live socket delivered that the
+              // history does not already contain.
+              events: [...history, ...liveEvents],
             },
           },
         };

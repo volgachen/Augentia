@@ -251,6 +251,14 @@ class SessionRunner:
     def current_system_prompt(self) -> str | None:
         return self._adapter.current_system_prompt()
 
+    async def estimate_context_tokens(self) -> dict:
+        """The live adapter's context estimate (see CAgentAdapter)."""
+        return await self._adapter.estimate_context_tokens()
+
+    @property
+    def compression_token_threshold(self) -> int | None:
+        return self._adapter.compression_token_threshold
+
     async def set_system_prompt(self, system_prompt: str, prompt_id: str | None = None) -> None:
         """Swap the live adapter's system prompt; NotImplementedError if unsupported.
 

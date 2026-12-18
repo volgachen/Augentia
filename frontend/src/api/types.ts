@@ -220,6 +220,17 @@ export interface CompressResult {
   token_count_is_estimate?: boolean | null;
 }
 
+// GET /sessions/{id}/context-tokens: how many tokens the model would see on
+// its next call (system prompt + enabled tool definitions + active messages
+// and summaries). Counted with the same rule as the compression threshold.
+export interface SessionContextTokens {
+  context_tokens: number;
+  // Session config overriding the agent template; null when neither sets it.
+  compression_token_threshold: number | null;
+  // The default counter estimates from UTF-8 JSON bytes / 3; show "≈".
+  is_estimate: boolean;
+}
+
 export interface StreamEvent {
   type: StreamEventType;
   data: string;

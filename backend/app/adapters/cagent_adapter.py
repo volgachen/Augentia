@@ -909,6 +909,46 @@ class CAgentAdapter(BaseAgentAdapter):
     def is_alive(self) -> bool:
         return self._alive
 
+    # ---- context size estimate (GET /sessions/{id}/context-tokens) ----
+
+    async def estimate_context_tokens(self) -> dict:
+        """The context the next model call would see, counted the way the
+        compression threshold is: Context.model_messages() over the live
+        history plus the agent's tool definitions, through
+        BaseAgent.count_context_tokens.
+
+        The history is read through AugentiaStore, so it is what a turn
+        would load: summaries stand in for the rows they replaced, a branch
+        borrows its source's prefix, and an assistant tool call whose result
+        has not been saved yet gets a synthesized result instead of failing
+        projection (a running turn or WAITING_CONFIRM must not 500 here).
+
+        Returns {"context_tokens": int, "is_estimate": bool}; the caller
+        adds compression_token_threshold. Raises ValueError when the history
+        cannot be projected at all (e.g. a missing compression boundary).
+        """
+        from cagent import BaseAgent, Context
+
+        if self._store is None:
+            raise ValueError("engine is not started")
+        agent_cls = self._agent_cls
+        if agent_cls is None:
+            raise ValueError("engine is not started")
+        records = await self._store.list_messages(self.session_id)
+        ctx = Context(self.session_id, messages=records,
+                      system_prompt=self._system_prompt or "",
+                      tool_image_limit=self._tool_image_limit)
+        messages = ctx.model_messages()
+        tools = agent_cls.tool_definitions(ctx)
+        tokens = await BaseAgent.count_context_tokens(messages, tools, None)
+        return {"context_tokens": tokens, "is_estimate": True}
+
+    @property
+    def compression_token_threshold(self) -> int | None:
+        """The session's effective threshold (config.json over the agent's)."""
+        value = self._config.get("compression_token_threshold")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     # ---- turn execution ----
 
     async def _run_turn_task(self, content: str, images: list[dict] | None = None,
