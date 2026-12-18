@@ -1048,8 +1048,11 @@ async def compressed_messages(db: IAgentDatabase, session_id: str, summary_id: s
         return transcript_messages(await joined_turn_rows(db, joined), include_compression=True)
     if not any(m.id == summary_id and is_summary(m) for m in rows):
         raise KeyError(f"Summary '{summary_id}' not found")
+    # Once, outside the comprehension: `in covered_by_ids(...)` in the `if`
+    # would recompute the whole set for every row.
+    covered = covered_by_ids(rows, summary_id)
     return transcript_messages(
-        [m for m in rows if (m.metadata or {}).get(COMPRESSED_BY) in covered_by_ids(rows, summary_id)],
+        [m for m in rows if (m.metadata or {}).get(COMPRESSED_BY) in covered],
         include_compression=True,
     )
 
@@ -1071,6 +1074,14 @@ def covered_by_ids(rows: list, summary_id: str) -> set[str]:
     Ids are matched against all rows, deleted ones included.
     """
     by_id = {m.id: m for m in rows}
+    # Index once: which summary rows each summary id has under it. Looking
+    # these up per chain member (instead of scanning `rows` again) is what
+    # keeps this linear on a session with tens of thousands of rows.
+    summaries_under: dict[str, list[str]] = {}
+    for m in rows:
+        owner = (m.metadata or {}).get(COMPRESSED_BY)
+        if owner and is_summary(m):
+            summaries_under.setdefault(owner, []).append(m.id)
     covered: set[str] = set()
     pending = [summary_id]
     while pending:
@@ -1094,8 +1105,7 @@ def covered_by_ids(rows: list, summary_id: str) -> set[str]:
         covered.update(chain)
         # Summaries this one (or any version of it) replaced directly.
         for summary in chain:
-            pending.extend(m.id for m in rows
-                           if (m.metadata or {}).get(COMPRESSED_BY) == summary and is_summary(m))
+            pending.extend(summaries_under.get(summary, ()))
     return covered
 
 
