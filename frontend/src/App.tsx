@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useStore } from "./store/sessions";
 import { useAuthStore } from "./store/auth";
 import { usePluginHostStore } from "./store/pluginHost";
 import { BACKEND_ORIGIN } from "./api/backend";
+import { useOpenSettings } from "./components/settingsContext";
 import ActiveSessionsMenu from "./components/ActiveSessionsMenu";
-import BackendSettings from "./components/BackendSettings";
 import ToastCenter from "./components/ToastCenter";
 
 const NAV = [
@@ -27,7 +27,9 @@ export default function App() {
   // Highlight the session we're viewing (if the current route is a console).
   const match = useLocation().pathname.match(/^\/console\/(.+)$/);
   const currentSessionId = match?.[1];
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // The backend-settings dialog lives in AuthGuard so the checking screen,
+  // the login page and this shell share one instance.
+  const onOpenSettings = useOpenSettings();
 
   useEffect(() => {
     setActiveSession(currentSessionId ?? null);
@@ -39,7 +41,7 @@ export default function App() {
       <nav className="shrink-0 border-b border-gray-800 px-6 py-3 flex items-center gap-6">
         <button
           type="button"
-          onClick={() => setSettingsOpen(true)}
+          onClick={onOpenSettings}
           title={`设置（后端：${BACKEND_ORIGIN}）`}
           className="font-semibold text-white tracking-tight hover:text-indigo-300 transition-colors"
         >
@@ -92,7 +94,6 @@ export default function App() {
         <Outlet />
       </main>
       <ToastCenter />
-      {settingsOpen && <BackendSettings onClose={() => setSettingsOpen(false)} />}
     </div>
   );
 }
