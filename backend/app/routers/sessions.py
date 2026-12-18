@@ -1231,6 +1231,106 @@ async def set_dispatch_mode(
     return await dispatching.view(db, session)
 
 
+@router.get("/{session_id}/context-tokens")
+async def get_session_context_tokens(
+    session_id: str,
+    db: IAgentDatabase = Depends(get_db),
+    registry: AdapterRegistry = Depends(get_registry),
+):
+    """How much context the session's next model call would carry.
+
+    Counted exactly like the compression threshold: the live history as a
+    turn would load it (summaries in place of what they replaced, a branch's
+    borrowed prefix included) plus the effective system prompt and tool
+    definitions, through CAgent's estimate (UTF-8 JSON bytes / 3 unless a
+    tokenizer is injected).
+
+        {"context_tokens": 18420, "compression_token_threshold": 60000,
+         "is_estimate": true}
+
+    compression_token_threshold is the session's effective value (its
+    config.json over the agent template's), null when compression by tokens
+    is off. A running or confirm-waiting session is estimated from what has
+    been saved so far; a tool call whose result is not saved yet counts with
+    a placeholder result.
+    """
+    try:
+        session = await db.get_session(session_id)
+        agent = await db.get_agent(session.agent_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    if agent.agent_type != AgentType.TOOL_USE:
+        raise HTTPException(status_code=409, detail="context tokens need a tool_use session")
+    try:
+        runner = registry.get(session_id)
+    except KeyError:
+        runner = None
+    if runner is not None:
+        try:
+            estimate = await runner.estimate_context_tokens()
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=f"history cannot be projected: {e}")
+        threshold = runner.compression_token_threshold
+    else:
+        # No live adapter (after a restart, before the first message): count
+        # from the persisted history with the config a turn would run on.
+        estimate, threshold = await _estimate_context_tokens_offline(session, agent, db)
+    return {
+        "context_tokens": estimate["context_tokens"],
+        "compression_token_threshold": threshold,
+        "is_estimate": estimate["is_estimate"],
+    }
+
+
+async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplate, db: IAgentDatabase):
+    """The estimate for a session without a live runner (see the route).
+
+    Mirrors build_adapter: the merged runtime config (session config.json
+    over the agent's), the effective system prompt and the agent's tools.
+    """
+    from cagent import BaseAgent, Context
+
+    from app.adapters.cagent_adapter import _DEFAULT_TOOL_IMAGE_LIMIT
+    from app.adapters.cagent_store import AugentiaStore
+    from app.adapters.tools.registry import resolve_tools
+    from app.core import session_runtime
+    from app.core.session_config import ensure_session_config
+
+    # The merged config build_adapter runs on. main wraps this as
+    # merged_runtime_config; the common ancestor only has the helper.
+    merged = getattr(session_runtime, "merged_runtime_config", None)
+    if merged is not None:
+        config = merged(ensure_session_config(session.id, agent.config), agent)
+    else:
+        config = session_runtime._with_agent_keys(  # noqa: SLF001 — same keys as build_adapter
+            ensure_session_config(session.id, agent.config), agent, (
+                "max_steps", "compression_token_threshold", "compression_turn_threshold",
+                "turn_compression_tool_call_threshold", "turn_compression_instruction",
+                "turn_compression_marker",
+                "compression_instruction", "compression_model", "compression_send_tools",
+                "compression_api_format",
+                "model_params", "compression_model_params",
+                "vision", "image_detail", "tool_image_limit", "tool_image_mode",
+                "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message"))
+    prompt = session.system_prompt_snapshot or effective_system_prompt(
+        agent, session, session.additional_prompt, session.additional_prompt_path)
+    tools, _warnings = resolve_tools(agent.tool_names)
+    tool_defs = [dict(name=tool.name, description=tool.description, parameters=tool.parameters_schema())
+                 for tool in tools]
+    limit = config.get("tool_image_limit", _DEFAULT_TOOL_IMAGE_LIMIT)
+    store = AugentiaStore(db, session.id)
+    try:
+        records = await store.list_messages(session.id)
+        ctx = Context(session.id, messages=records, system_prompt=prompt, tool_image_limit=limit)
+        messages = ctx.model_messages()
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=f"history cannot be projected: {e}")
+    tokens = await BaseAgent.count_context_tokens(messages, tool_defs, None)
+    threshold = config.get("compression_token_threshold")
+    threshold = threshold if isinstance(threshold, int) and not isinstance(threshold, bool) else None
+    return {"context_tokens": tokens, "is_estimate": True}, threshold
+
+
 @router.get("/{session_id}/failed-joins")
 async def list_failed_joins(session_id: str, db: IAgentDatabase = Depends(get_db)):
     """The failed branches counted in failed_joins: task, error, branch id."""
