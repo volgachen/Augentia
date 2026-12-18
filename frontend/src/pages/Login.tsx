@@ -2,15 +2,17 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { useAuthStore } from "../store/auth";
 import { BACKEND_ORIGIN } from "../api/backend";
-import BackendSettings from "../components/BackendSettings";
 
-export default function Login() {
+/**
+ * @param onOpenSettings Opens the backend-settings dialog, which is owned and
+ *   rendered by `AuthGuard` so it is shared with the checking screen and the
+ *   main app (one dialog, one piece of state).
+ */
+export default function Login({ onOpenSettings }: { onOpenSettings: () => void }) {
   const login = useAuthStore((state) => state.login);
   const error = useAuthStore((state) => state.error);
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  // Reachable here too: with a wrong backend address the app never gets past login.
-  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -35,7 +37,7 @@ export default function Login() {
         <h1 className="mb-1 text-xl font-semibold text-white">
           <button
             type="button"
-            onClick={() => setSettingsOpen(true)}
+            onClick={onOpenSettings}
             title="设置后端地址"
             className="hover:text-indigo-300 transition-colors"
           >
@@ -67,7 +69,6 @@ export default function Login() {
           {submitting ? "登录中…" : "登录"}
         </button>
       </form>
-      {settingsOpen && <BackendSettings onClose={() => setSettingsOpen(false)} />}
     </main>
   );
 }
