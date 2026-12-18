@@ -6,6 +6,7 @@ import type {
   CompressResult,
   FailedJoin,
   Session,
+  SessionContextTokens,
   SessionCreateMode,
   SessionModelView,
   Message,
@@ -354,6 +355,10 @@ export const api = {
         method: "POST",
         ...(options ? { body: JSON.stringify(options) } : {}),
       }, LONG_REQUEST_TIMEOUT_MS),
+    // 409 when the history cannot be projected (e.g. a summary pointing at
+    // a missing row): callers show "unavailable" rather than an error.
+    contextTokens: (id: string) =>
+      request<SessionContextTokens>(`/sessions/${id}/context-tokens`),
     tasks: (id: string) => request<Task[]>(`/sessions/${id}/tasks`),
     delete: (id: string) =>
       request<void>(`/sessions/${id}`, { method: "DELETE" }),

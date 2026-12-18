@@ -20,6 +20,7 @@ import BranchIcon from "../components/BranchIcon";
 import FailedJoinsBadge from "../components/FailedJoinsBadge";
 import { AttachmentTray } from "../components/ImageAttachments";
 import { ACCEPTED_IMAGE_TYPES, useImageAttachments } from "../hooks/useImageAttachments";
+import { useContextTokens } from "../hooks/useContextTokens";
 import ConsoleItemLine from "../components/console/ConsoleItemLine";
 import {
   buildConsoleItems,
@@ -221,6 +222,18 @@ export default function LiveConsole() {
         ? (await api.sessions.compressedMessages(sessionId, summaryId)).map(messageToEvent)
         : [],
     [sessionId],
+  );
+
+  // Context tokens for the Overview tab. Must be called before the "session
+  // not found" early return (rules of hooks), so it reads from `entry` with
+  // optional chaining. Refetched on session change, when the Overview tab is
+  // (re)shown, and whenever the transcript or the busy state moves — which
+  // covers a compression finishing, since it flips the session through
+  // COMPRESSING and back.
+  const contextTokens = useContextTokens(
+    sessionId,
+    sidebarTab === "overview",
+    `${entry?.events.length ?? 0}:${entry?.session.status ?? ""}`,
   );
 
   if (!entry) {
@@ -912,6 +925,25 @@ export default function LiveConsole() {
                   />
                 </div>
                 <div className="shrink-0 border-t border-gray-800 pt-3">
+                  {/* Context the model would see on its next call. "≈" marks the
+                      default byte-based estimate; "/ N" appears only when a
+                      compression threshold is configured. */}
+                  <div className="mb-2 flex items-baseline justify-between gap-2 text-[11px]">
+                    <span className="text-gray-500">Context tokens</span>
+                    <span
+                      data-testid="context-tokens"
+                      title="模型下一次调用时会看到的 token 数（系统提示词 + 启用的工具定义 + 当前活跃的消息与摘要）"
+                      className="font-mono text-gray-300"
+                    >
+                      {contextTokens
+                        ? `${contextTokens.is_estimate ? "≈ " : ""}${contextTokens.context_tokens.toLocaleString()}${
+                            contextTokens.compression_token_threshold != null
+                              ? ` / ${contextTokens.compression_token_threshold.toLocaleString()}`
+                              : ""
+                          }`
+                        : "—"}
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={handleCompress}
