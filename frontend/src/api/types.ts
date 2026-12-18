@@ -209,6 +209,11 @@ export interface CompressOptions {
   // turns; otherwise the result is "skipped" with the reason.
   from_message_id?: string;
   through_message_id?: string;
+  // Keep the summaries already in the history and compress only what follows
+  // the last one. Exclusive with every option above. Result kind is "range";
+  // "skipped" with reason "no completed turns after the last summary" when
+  // there is nothing new to compress.
+  after_last_summary?: boolean;
 }
 
 export interface CompressResult {
