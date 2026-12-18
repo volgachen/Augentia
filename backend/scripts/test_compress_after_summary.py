@@ -1,0 +1,311 @@
+"""Offline checks: compress only what is after the last range_summary.
+
+Two ways to get there, both producing one new range_summary and leaving
+earlier summaries in place:
+
+  - manual: POST /compress {"after_last_summary": true}
+  - automatic: the token / turn threshold, at the end of a turn (run_turn)
+    and, for a dispatching host, after a branch result joined
+
+Covers:
+  1. manual after_last_summary with no summary yet -> all completed turns
+     become the first range_summary; again after new turns -> only those
+     turns become S2 and S1 stays live; again with nothing new -> skipped
+  2. manual without after_last_summary -> the whole-history
+     compression_completed mark, covering S1 and S2
+  3. after_last_summary with since / hours / span -> 422
+  4. a session with compression_token_threshold (or turn threshold):
+     the end-of-turn compression is a range_summary and the old one stays
+  5. a dispatching host with a threshold: after a branch joins, the host
+     compresses the turns after its last summary on its own
+  6. a branch made by diverge: after_last_summary skips the borrowed prefix
+
+Run from backend/:  python scripts/test_compress_after_summary.py
+"""
+import asyncio
+import json
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+import _common  # noqa: F401 — sets sys.path + logging
+_common.use_isolated_state("augentia-after-summary-")
+
+import app.adapters.cagent_adapter as cagent_adapter_module
+from app.adapters.registry import AdapterRegistry
+from app.core.session_runtime import build_runner
+from app.db.mock import MockMemoryDatabase
+from app.models.domain import AgentTemplate, AgentType, MessageRole, SessionStatus
+from app.routers.sessions import (
+    CompressRequest, DeriveSessionRequest, compress_session, diverge_from_message,
+    post_message, set_dispatch_mode, DispatchModeRequest,
+)
+
+from _common import fail, ok, section
+
+FAILURES: list[str] = []
+T0 = datetime(2026, 11, 16, tzinfo=timezone.utc)
+
+
+def check(condition: bool, label: str) -> None:
+    if condition:
+        ok(label)
+    else:
+        fail(label)
+        FAILURES.append(label)
+
+
+def summaries(db, sid="s"):
+    async def go():
+        rows = await db.get_messages(sid, include_deleted=True)
+        return ([m for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary"],
+                [m for m in rows if m.role == MessageRole.MARK
+                 and '"compression_completed"' in (m.content or "")])
+    return asyncio.run(go())
+
+
+async def live_summaries(db, sid="s"):
+    rows = await db.get_messages(sid)
+    return [m for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary"]
+
+
+async def whole_summaries(db, sid="s"):
+    rows = await db.get_messages(sid)
+    return [m for m in rows if m.role == MessageRole.MARK and '"compression_completed"' in (m.content or "")]
+
+
+async def wait_idle(runner):
+    for _ in range(300):
+        if not runner.is_busy:
+            return
+        await asyncio.sleep(0.01)
+
+
+async def wait_for(pred, timeout=10.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        v = await pred() if asyncio.iscoroutinefunction(pred) else pred()
+        if v:
+            return v
+        await asyncio.sleep(0.02)
+    return None
+
+
+async def main() -> int:
+    db = MockMemoryDatabase()
+    seen: list[list[dict]] = []
+
+    async def model(*, messages, tools, tool_choice=None):
+        seen.append(messages)
+        last = next((m["content"] for m in reversed(messages)
+                     if m.get("role") == "user" and isinstance(m["content"], str)), "")
+        if last.startswith("SUM") or last.startswith("Summarize"):
+            # Distinct per call so each summary is identifiable.
+            return {"content": f"SUMMARY #{len(seen)}"}
+        return {"content": f"re: {last}"}
+
+    original = cagent_adapter_module._make_model
+    cagent_adapter_module._make_model = lambda client, name: model
+    registry = AdapterRegistry()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = await db.create_agent(AgentTemplate(
+                name="inc", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}}, openai_model="test-model"))
+            s = await db.create_session(agent.id, working_dir=tmp, session_id="s")
+            await build_runner(s, agent, db, registry)
+            runner = registry.get("s")
+
+            async def turn(text):
+                await runner.submit(text)
+                await wait_idle(runner)
+
+            async def compress(**body):
+                return await compress_session("s", CompressRequest(**body), db=db, registry=registry)
+
+            section("1a. manual after_last_summary with no summary yet")
+            await turn("one")
+            await turn("two")
+            r = await compress(after_last_summary=True)
+            check(r["status"] == "compressed" and r["kind"] == "range",
+                  f"first incremental compression ran ({r.get('status')}, {r.get('kind')})")
+            live = await live_summaries(db)
+            check(len(live) == 1, f"one range_summary now ({len(live)})")
+            s1 = live[0].id
+            whole = await whole_summaries(db)
+            check(not whole, "no whole-history compression_completed was written")
+
+            section("1b. new turns, again -> only they become S2; S1 stays")
+            await turn("three")
+            await turn("four")
+            r = await compress(after_last_summary=True)
+            check(r["status"] == "compressed" and r["kind"] == "range",
+                  f"second incremental compression ran ({r})")
+            live = await live_summaries(db)
+            check(len(live) == 2 and s1 in {m.id for m in live},
+                  f"S1 is still live and S2 was added ({[m.id[:8] for m in live]})")
+            s1_row, s2_row = sorted(live, key=lambda m: m.created_at)
+            check(s1_row.deleted_at is None, "S1 is not soft-deleted")
+            replaced = set(s2_row.metadata.get("replaced_message_ids") or [])
+            check(s1_row.id not in replaced, "S2 did not replace S1")
+            section("1c. nothing new after the last summary -> skipped")
+            r = await compress(after_last_summary=True)
+            check(r["status"] == "skipped"
+                  and r["reason"] == "no completed turns after the last summary",
+                  f"skipped with the reason ({r})")
+            live = await live_summaries(db)
+            check(len(live) == 2, "no new summary was written")
+
+            section("1d. the model sees S1 before S2")
+            await turn("five")
+            last = [m["content"] for m in seen[-1] if m.get("role") == "user"]
+            summaries_seen = [c for c in last if str(c).startswith("SUMMARY")]
+            check(len(summaries_seen) == 2, f"the model sees both summaries ({last[:4]})")
+            check(summaries_seen == [s1_row.content, s2_row.content],
+                  f"S1 comes before S2, in order ({summaries_seen})")
+            # The extra turn is compressed away before the whole-history check.
+            await compress(after_last_summary=True)
+
+            section("2. manual without after_last_summary -> whole-history mark")
+            r = await compress()
+            check(r["status"] == "compressed" and r["kind"] == "session",
+                  f"whole-history compression ran ({r.get('status')}, {r.get('kind')})")
+            whole = await whole_summaries(db)
+            check(len(whole) == 1, f"one compression_completed mark ({len(whole)})")
+            live = await live_summaries(db)
+            check(s1_row.id not in {m.id for m in live},
+                  f"S1 is now under the whole-history summary (live: {[m.id[:8] for m in live]})")
+            covered = set((whole[0].metadata or {}).get("replaced_message_ids") or []) if whole else set()
+            check(s1_row.id in covered or s1_row.deleted_at is not None
+                  or (await db.get_message(s1_row.id)).deleted_at is not None,
+                  "S1 was replaced by the whole-history summary")
+
+            section("3. after_last_summary excludes since / hours / span -> 422")
+            from fastapi import HTTPException
+            for body in ({"after_last_summary": True, "hours": 1},
+                         {"after_last_summary": True, "since": T0},
+                         {"after_last_summary": True, "from_message_id": "a", "through_message_id": "b"}):
+                try:
+                    await compress(**body)
+                    check(False, f"{body} was accepted")
+                except HTTPException as e:
+                    check(e.status_code == 422, f"{list(body)[1:]} -> 422 ({e.status_code})")
+
+            section("4. threshold at the end of a turn -> range_summary, old one kept")
+            await registry.remove("s")
+            th_agent = await db.create_agent(AgentTemplate(
+                name="th", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}, "compression_turn_threshold": 2},
+                openai_model="test-model"))
+            t = await db.create_session(th_agent.id, working_dir=tmp, session_id="t")
+            await build_runner(t, th_agent, db, registry)
+            tr = registry.get("t")
+            await tr.submit("a one")
+            await wait_idle(tr)
+            await tr.submit("a two")
+            await wait_idle(tr)
+            live = await live_summaries(db, "t")
+            check(len(live) == 1, f"two turns reached the turn threshold -> one range_summary ({len(live)})")
+            first_id = live[0].id if live else None
+            await tr.submit("a three")
+            await wait_idle(tr)
+            live = await live_summaries(db, "t")
+            check(len(live) == 1, f"one turn after it is below the threshold -> nothing new ({len(live)})")
+            await tr.submit("a four")
+            await wait_idle(tr)
+            live = await live_summaries(db, "t")
+            check(len(live) == 2 and first_id in {m.id for m in live},
+                  f"two more turns -> a second range_summary, the first kept ({len(live)})")
+            whole = await whole_summaries(db, "t")
+            check(not whole, "the threshold path never wrote a whole-history mark")
+
+            section("5. dispatch host: after a branch joins, the host compresses on its own")
+            d_agent = await db.create_agent(AgentTemplate(
+                name="disp", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a dispatch host.", tool_names=[],
+                config={"tool_approvals": {}, "compression_turn_threshold": 2},
+                openai_model="test-model"))
+            await db.create_session(d_agent.id, working_dir=tmp, session_id="host")
+            await build_runner(await db.get_session("host"), d_agent, db, registry)
+            # A normal turn first, so branches have history to borrow.
+            hr = registry.get("host")
+            await hr.submit("host setup")
+            await wait_idle(hr)
+            await set_dispatch_mode("host", DispatchModeRequest(enabled=True), db=db, registry=registry)
+            from app.routers.sessions import PostMessageRequest
+            for text in ("task one", "task two"):
+                await post_message("host", PostMessageRequest(content=text), db=db, registry=registry)
+            async def _two_joined():
+                return await _joined_count(db, "host") >= 2
+            joined = await wait_for(_two_joined, timeout=15)
+            branches = [b for b in await db.list_sessions() if b.join_into_session_id == "host"]
+            check(joined is not None,
+                  f"two branch results joined the host (branches={[(b.id[:8], bool(b.joined_message_id), b.join_outcome) for b in branches]})")
+            async def _one_summary():
+                return len(await live_summaries(db, "host")) >= 1
+            await wait_for(_one_summary, timeout=10)
+            live = await live_summaries(db, "host")
+            check(len(live) >= 1, f"the host compressed the joined turns into a range_summary ({len(live)})")
+            covered = set()
+            for m in live:
+                covered |= set((m.metadata or {}).get("replaced_message_ids") or [])
+            joined_rows = [m.id for m in await db.get_messages("host", include_deleted=True)
+                           if (m.metadata or {}).get("cagent_name") == "branch_summary"]
+            check(any(j in covered for j in joined_rows),
+                  "the host's range_summary replaced a joined branch_summary")
+            whole = await whole_summaries(db, "host")
+            check(not whole, "the host's automatic compression is not a whole-history mark")
+
+            section("6. a diverged branch skips the borrowed prefix")
+            await registry.remove("s")
+            await build_runner(await db.get_session("s"), agent, db, registry)
+            await registry.get("s").submit("a live row to diverge from")
+            await wait_idle(registry.get("s"))
+            rows = await db.get_messages("s", include_deleted=True)
+            anchor = next(m for m in rows if m.role == MessageRole.USER and m.deleted_at is None
+                          and not (m.metadata or {}).get("cagent_name"))
+            branch = await diverge_from_message("s", anchor.id, DeriveSessionRequest(),
+                                                db=db, registry=registry)
+            br = registry.get(branch.id)
+            await br.submit("branch own turn")
+            await wait_idle(br)
+            r = await compress_session(branch.id, CompressRequest(after_last_summary=True),
+                                       db=db, registry=registry)
+            check(r["status"] == "compressed" and r["kind"] == "range",
+                  f"the branch compressed its own turn ({r})")
+            bl = [m for m in await live_summaries(db, branch.id)
+                  if not (m.metadata or {}).get("borrowed_from")]
+            check(len(bl) == 1, f"one range_summary of the branch's own ({len(bl)})")
+            covered = set(bl[0].metadata.get("replaced_message_ids") or []) if bl else set()
+            borrowed_rows = [m for m in await db.get_messages(branch.id, include_deleted=True)
+                             if (m.metadata or {}).get("borrowed_from")]
+            check(not covered & {m.id for m in borrowed_rows},
+                  "the branch's summary replaced no borrowed row")
+    finally:
+        cagent_adapter_module._make_model = original
+        for sid in list(getattr(registry, "_runners", {})):
+            await registry.remove(sid)
+    if FAILURES:
+        print(f"\n{len(FAILURES)} CHECK(S) FAILED")
+        return 1
+    print("\nALL COMPRESS-AFTER-SUMMARY CHECKS PASSED")
+    return 0
+
+
+async def _joined_count(db, sid):
+    # A joined branch_summary carries from_session_id (not an "own" row), and
+    # once the host compresses it, it is soft-deleted under the summary: count
+    # every ok join, deleted or not.
+    return sum(1 for m in await db.get_messages(sid, include_deleted=True)
+               if (m.metadata or {}).get("cagent_name") == "branch_summary"
+               and not (m.metadata or {}).get("dropped"))
+
+
+async def _async_len(coro):
+    return len(await coro)
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

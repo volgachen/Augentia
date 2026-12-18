@@ -149,6 +149,10 @@ class CompressRequest(BaseModel):
     # and the result says why. Excludes since / hours / until.
     from_message_id: str | None = None
     through_message_id: str | None = None
+    # Compress the completed turns after the last range_summary into one new
+    # range_summary, leaving earlier summaries in place (the incremental mode
+    # the threshold uses). Excludes since / hours / until and the span.
+    after_last_summary: bool = False
 
 
 class RetryMessageRequest(BaseModel):
@@ -1757,6 +1761,12 @@ async def compress_session(
     of whole turns into a range summary in its place.
     """
     body = body or CompressRequest()
+    if body.after_last_summary and (body.since is not None or body.hours is not None
+                                    or body.until is not None
+                                    or body.from_message_id is not None
+                                    or body.through_message_id is not None):
+        raise HTTPException(status_code=422,
+                            detail="after_last_summary excludes since / hours / until and a message span")
     span = None
     if body.from_message_id is not None or body.through_message_id is not None:
         if not (body.from_message_id and body.through_message_id):
@@ -1793,6 +1803,8 @@ async def compress_session(
         options["instruction"] = instruction
     if span is not None:
         options["span"] = span
+    if body.after_last_summary:
+        options["after_last_summary"] = True
     try:
         session = await db.get_session(session_id)
         agent = await db.get_agent(session.agent_id)

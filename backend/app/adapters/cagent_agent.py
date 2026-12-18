@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import inspect
 
-from cagent import BaseAgent, Tool
+from cagent import BaseAgent, Context, Tool
+from cagent.context import append_messages
 from cagent.images import Image
 from cagent.tools.base import ToolResult
 
@@ -322,17 +323,159 @@ def make_agent_class(
                 return await super().call_summarizer(model, ctx, messages, instruction)
 
         @classmethod
+        def select_after_last_summary(cls, ctx):
+            """(start, end) for an incremental range: everything completed after
+            the last live range_summary, as one new range_summary.
+
+            Segments that hold borrowed rows are left out (a branch cannot
+            compress its source's history). With no live range_summary at all,
+            the candidates are every non-borrowed segment. The end is the last
+            completed turn among them; range summaries inside the window stay
+            as they are. None with ctx.compression_skip_reason when there is
+            nothing completed to compress.
+            """
+            borrowed = borrowed_ids() if borrowed_ids is not None else set()
+            segments = [seg for seg in cls.compression_segments(ctx)
+                        if not any(ctx.messages[i]["id"] in borrowed
+                                   for i in range(seg["start"], seg["end"] + 1))]
+            last_summary = None
+            for k, seg in enumerate(segments):
+                if seg["range_summary"]:
+                    last_summary = k
+            candidates = segments[last_summary + 1:] if last_summary is not None else segments
+            first = last = None
+            for k, seg in enumerate(candidates):
+                if seg["completed"] and not seg["range_summary"]:
+                    if first is None:
+                        first = k
+                    last = k
+            if first is None:
+                ctx.compression_skip_reason = "no completed turns after the last summary"
+                return None
+            return candidates[first]["start"], candidates[last]["end"]
+
+        @classmethod
+        def should_compress(cls, ctx):
+            # A manual whole-history compression (force_compression) keeps
+            # CAgent's rule. The threshold check at the end of a turn counts
+            # only the turns completed after the last range summary: the
+            # history before it is already summarized and stays as it is.
+            if ctx.force_compression:
+                return super().should_compress(ctx)
+            if ctx.stop_reason not in ("completed", "step_limit"):
+                return False
+            turns_after = cls.turns_after_last_summary(ctx)
+            if turns_after <= 0:
+                return False
+            return ((ctx.compression_token_threshold is not None and ctx.num_tokens is not None
+                     and ctx.num_tokens >= ctx.compression_token_threshold)
+                    or (ctx.compression_turn_threshold is not None
+                        and turns_after >= ctx.compression_turn_threshold))
+
+        @classmethod
+        def turns_after_last_summary(cls, ctx):
+            """Completed turns after the last live range_summary (borrowed or
+            not: a branch's own turns count), 0 when there are none."""
+            last = None
+            segments = cls.compression_segments(ctx)
+            for k, seg in enumerate(segments):
+                if seg["range_summary"]:
+                    last = k
+            tail = segments[last + 1:] if last is not None else segments
+            return sum(1 for seg in tail if seg["completed"] and not seg["range_summary"])
+
+        @classmethod
         async def launch_compression_task(cls, store, ctx, model, **kwargs):
             # Whole-history compression summarizes everything up to a turn
             # boundary, borrowed rows included; a branch can't replace those.
             # Skipped (threshold-triggered or manual); range compression of
             # the branch's own turns still works.
+            if not ctx.force_compression:
+                # Threshold-triggered at the end of a turn: an incremental
+                # range (everything after the last range_summary) rather than
+                # a whole-history summary, so earlier summaries stay.
+                selected = cls.select_after_last_summary(ctx)
+                if selected is None:
+                    return
+                await cls.compress_range(store, ctx, model, *selected,
+                                         count_tokens=kwargs.get("count_tokens"),
+                                         instruction=kwargs.get("instruction") or cls.COMPRESSION_INSTRUCTION)
+                return
             if borrowed_ids is not None and borrowed_ids():
                 ctx.compression_skip_reason = (
                     "this branch borrows its earlier history, which it cannot compress; "
                     "compress only recent turns (since / hours) instead")
                 return
-            return await super().launch_compression_task(store, ctx, model, **kwargs)
+            return await cls._whole_history_compression(store, ctx, model, **kwargs)
+
+        @classmethod
+        async def _whole_history_compression(cls, store, ctx, model, *, count_tokens=None,
+                                             instruction=None):
+            """BaseAgent.launch_compression_task with one fix.
+
+            CAgent builds its `candidate` context as ctx.messages + the
+            completion mark before that mark has an id, then projects it.
+            Context.model_messages only reads ["id"] from every row once some
+            range summary listed replaced_message_ids, so on a session that
+            already holds a range summary the projection raises KeyError and
+            the whole-history compression fails. Give the preview an id.
+            Everything else is CAgent's.
+            """
+            from cagent.context import is_compressible_turn_end
+            from cagent.storage import maybe_await
+            import logging as _logging
+
+            logger = _logging.getLogger("cagent.agent")
+            try:
+                if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
+                    ctx.stop("interrupted")
+                    return
+                through = next(m["id"] for m in reversed(ctx.messages)
+                               if is_compressible_turn_end(m))
+                boundary = next(i for i, m in enumerate(ctx.messages) if m["id"] == through)
+                messages = Context(ctx.session_id, messages=ctx.messages[:boundary + 1],
+                                   system_prompt=ctx.system_prompt,
+                                   tool_image_limit=ctx.tool_image_limit).model_messages()
+                started = (await append_messages(store, ctx, [{
+                    "role": "mark", "name": "compression_started",
+                    "metadata": {"through_message_id": through},
+                }]))[0]
+                before = await cls.count_context_tokens(
+                    ctx.model_messages(), cls.tool_definitions(ctx), count_tokens)
+                messages = await cls.prepare_model_messages(store, ctx, messages)
+                output = await cls.call_summarizer(
+                    model, ctx, messages, instruction or cls.COMPRESSION_INSTRUCTION)
+                if (not isinstance(output, dict) or not isinstance(output.get("content"), str)
+                        or not output["content"].strip() or output.get("tool_calls")):
+                    raise ValueError("Compression must return non-empty text without tool calls")
+                if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
+                    ctx.stop("interrupted")
+                    return
+                completion = {
+                    "role": "mark", "name": "compression_completed", "content": output["content"].strip(),
+                    "metadata": {"compression_id": started["id"], "through_message_id": through},
+                }
+                candidate = Context(ctx.session_id, messages=ctx.messages + [
+                    # The preview needs an id to survive projection (see above).
+                    {**completion, "id": f"preview_{ctx.turn_id}"}],
+                    system_prompt=ctx.system_prompt, tool_image_limit=ctx.tool_image_limit)
+                after = await cls.count_context_tokens(
+                    candidate.model_messages(), cls.tool_definitions(ctx), count_tokens)
+                if after >= before:
+                    raise ValueError("Summary did not reduce context tokens")
+                if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
+                    ctx.stop("interrupted")
+                    return
+                completion["metadata"].update(
+                    num_tokens_before=before, num_tokens_after=after,
+                    token_count_is_estimate=count_tokens is None, usage=output.get("usage"))
+                await append_messages(store, ctx, [completion])
+                ctx.num_tokens = after
+                ctx.compression_applied = True
+                ctx.compression_kind = "session"
+            except Exception as exc:
+                ctx.compression_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Compression failed for %s: %s", ctx.session_id, ctx.compression_error)
 
         @classmethod
         def select_compression_range(cls, ctx, since, until=None):
