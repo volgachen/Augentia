@@ -99,7 +99,7 @@ const SPECS: Spec[] = [
   {
     key: "summary_tiers",
     label: "Summary merge: tiers",
-    hint: '多级合并规则，JSON 数组，按顺序检查：[{"kind":"hourly","into":"daily","token_threshold":40000,"instruction":"可选"}]。kind＝被合并的摘要类型；into＝合并后新摘要的类型（省略等于 kind）；token_threshold＝这几条加起来达到多少就合并。留空＝不设置（跟随 agent）。',
+    hint: '多级合并规则，JSON 数组，按顺序检查：[{"kind":"hourly","into":"daily","token_threshold":40000}]。kind＝被合并的摘要类型，可写单个字符串（如 "default"、"L1"），也可写数组（如 ["L1","L2"]，表示把它们合起来算阈值）；未指定类型的摘要默认标为 "default"。into＝合并后新摘要的类型（省略等于 kind，数组时取最后一个）。token_threshold＝加起来达到多少就合并。留空＝不设置（跟随 agent）。',
     kind: "json[]",
     rows: 4,
     group: "History compression",
@@ -210,9 +210,21 @@ function toText(spec: Spec, value: unknown): string {
 }
 
 // Shape of one entry in summary_tiers, mirroring the backend's
-// _check_summary_tiers: kind and token_threshold required, into and
-// instruction optional, no other keys.
+// _check_summary_tiers: kind (a non-empty string, or a non-empty array of
+// them, combined for the threshold) and token_threshold required, into and
+// instruction optional, no other keys. An omitted into defaults to kind,
+// or to the last element when kind is an array.
 const TIER_KEYS = new Set(["kind", "into", "token_threshold", "instruction"]);
+
+// null when `kind` is acceptable, else the problem with it.
+function explainKind(kind: unknown): string | null {
+  const blank = (v: unknown) => typeof v !== "string" || !v.trim();
+  if (typeof kind === "string") return blank(kind) ? "kind 需为非空字符串" : null;
+  if (!Array.isArray(kind)) return kind === undefined ? "缺少 kind" : "kind 需为字符串或字符串数组";
+  if (kind.length === 0) return "kind 数组不能为空";
+  const bad = kind.findIndex(blank);
+  return bad === -1 ? null : `kind 数组第 ${bad + 1} 项需为非空字符串`;
+}
 
 function explainTier(entry: unknown, index: number): string | null {
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -221,9 +233,8 @@ function explainTier(entry: unknown, index: number): string | null {
   const tier = entry as Record<string, unknown>;
   const unknown = Object.keys(tier).filter((k) => !TIER_KEYS.has(k));
   if (unknown.length) return `第 ${index + 1} 项有未知字段：${unknown.join("、")}`;
-  if (typeof tier.kind !== "string" || !tier.kind.trim()) {
-    return `第 ${index + 1} 项缺少 kind`;
-  }
+  const kindProblem = explainKind(tier.kind);
+  if (kindProblem) return `第 ${index + 1} 项的${kindProblem}`;
   if (tier.into !== undefined && (typeof tier.into !== "string" || !tier.into.trim())) {
     return `第 ${index + 1} 项的 into 需为非空字符串`;
   }
