@@ -514,6 +514,133 @@ async def main() -> int:
                   "summary_tiers: unknown key rejected")
             check(not valid({"summary_tiers": "hourly"}), "summary_tiers: non-list rejected")
             check(valid({"summary_tiers": None}), "summary_tiers: null ok")
+            check(valid({"summary_tiers": [{"kind": ["L1", "L2"], "token_threshold": 10}]}),
+                  "summary_tiers: kind as a list ok")
+            check(not valid({"summary_tiers": [{"kind": [], "token_threshold": 10}]}),
+                  "summary_tiers: empty kind list rejected")
+            check(not valid({"summary_tiers": [{"kind": ["L1", ""], "token_threshold": 10}]}),
+                  "summary_tiers: blank item in kind list rejected")
+            check(not valid({"summary_tiers": [{"kind": [123], "token_threshold": 10}]}),
+                  "summary_tiers: non-string item in kind list rejected")
+
+            section("F. an unlabelled summary is the 'default' kind")
+            # Manual, no summary_kind.
+            f_agent = await db.create_agent(AgentTemplate(
+                name="dflt", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}},
+                openai_model="test-model"))
+            await db.create_session(f_agent.id, working_dir=tmp, session_id="f")
+            await build_runner(await db.get_session("f"), f_agent, db, registry)
+            fr = registry.get("f")
+            await fr.submit("f one")
+            await wait_idle(fr)
+
+            async def kinds_in(sid):
+                rows = await db.get_messages(sid)
+                return [((m.metadata or {}).get("summary_kind"), (m.metadata or {}).get("cagent_name"))
+                        for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary"]
+
+            manual = await compress_session("f", CompressRequest(after_last_summary=True), db=db, registry=registry)
+            check(manual["status"] == "compressed", f"unlabelled manual compression ran ({manual['status']})")
+            check((await kinds_in("f"))[-1][0] == "default", f"manual summary_kind defaults to 'default' ({await kinds_in('f')})")
+            # Automatic L1 at the turn threshold: a fresh session with one.
+            a_agent = await db.create_agent(AgentTemplate(
+                name="dflt-auto", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}, "compression_turn_threshold": 1},
+                openai_model="test-model"))
+            await db.create_session(a_agent.id, working_dir=tmp, session_id="fa")
+            await build_runner(await db.get_session("fa"), a_agent, db, registry)
+            fa = registry.get("fa")
+            await fa.submit("fa one")
+            await wait_idle(fa)
+            live = [m for m in await db.get_messages("fa") if (m.metadata or {}).get("cagent_name") == "range_summary"]
+            check(len(live) == 1 and live[0].metadata.get("summary_kind") == "default",
+                  f"automatic L1 summary is 'default' too ({[m.metadata.get('summary_kind') for m in live]})")
+            # A tier whose kind is "default" upgrades them.
+            g_agent = await db.create_agent(AgentTemplate(
+                name="dflt-up", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {},
+                        "summary_tiers": [{"kind": "default", "into": "L1", "token_threshold": 60}]},
+                openai_model="test-model"))
+            async def summarizer_g(*, messages, tools, tool_choice=None):
+                last = next((m["content"] for m in reversed(messages)
+                             if m.get("role") == "user" and isinstance(m["content"], str)), "")
+                if last.startswith("Summarize"):
+                    return {"content": "x" * 45}
+                return {"content": f"re: {last}"}
+
+            saved_model_g = cagent_adapter_module._make_model
+            cagent_adapter_module._make_model = lambda client, name: summarizer_g
+            await db.create_session(g_agent.id, working_dir=tmp, session_id="g")
+            await build_runner(await db.get_session("g"), g_agent, db, registry)
+            gr = registry.get("g")
+            for i in range(2):
+                await gr.submit(f"g turn {i} " + "y" * 120)
+                await wait_idle(gr)
+                r = await compress_session("g", CompressRequest(after_last_summary=True), db=db, registry=registry)
+                check(r["status"] == "compressed", f"unlabelled summary {i} written ({r['status']})")
+            live = [m for m in await db.get_messages("g") if (m.metadata or {}).get("cagent_name") == "range_summary"]
+            check([m.metadata.get("summary_kind") for m in live] == ["L1"],
+                  f"two 'default' summaries merged into an L1 ({[m.metadata.get('summary_kind') for m in live]})")
+            cagent_adapter_module._make_model = saved_model_g
+
+            section("G. a tier with kind ['L1','L2'] merges them jointly into L3")
+            # History: [L3, L2, L1]. L2 + L1 together cross the joint threshold
+            # and become one new L3; the old L3 in front is not swallowed. A
+            # second tier then merges the two L3s into one.
+            h_agent = await db.create_agent(AgentTemplate(
+                name="joint", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {},
+                        "summary_tiers": [
+                            {"kind": ["L1", "L2"], "into": "L3", "token_threshold": 60},
+                            {"kind": "L3", "token_threshold": 60},
+                        ]},
+                openai_model="test-model"))
+            async def summarizer_h(*, messages, tools, tool_choice=None):
+                last = next((m["content"] for m in reversed(messages)
+                             if m.get("role") == "user" and isinstance(m["content"], str)), "")
+                if last.startswith("Summarize"):
+                    return {"content": "x" * 45}
+                return {"content": f"re: {last}"}
+
+            saved_model_h = cagent_adapter_module._make_model
+            cagent_adapter_module._make_model = lambda client, name: summarizer_h
+            await db.create_session(h_agent.id, working_dir=tmp, session_id="h")
+            await build_runner(await db.get_session("h"), h_agent, db, registry)
+
+            async def seed_kind(sid, content, kind, at_hours):
+                return await db.add_message(
+                    sid, MessageRole.USER, content, created_at=T0 + timedelta(hours=at_hours),
+                    metadata={"cagent_name": "range_summary", "replaced_message_ids": [],
+                              "since": T0.isoformat(), "through_message_id": None, "summary_kind": kind})
+
+            # Three ~35-token summaries, oldest first: L3, L2, L1.
+            old_l3 = await seed_kind("h", "x" * 45, "L3", 1)
+            l2 = await seed_kind("h", "x" * 45, "L2", 2)
+            l1 = await seed_kind("h", "x" * 45, "L1", 3)
+            # One merge pass: L2 + L1 become a new L3 (the old L3 in front
+            # stays), then the second tier folds the two L3s into one.
+            await registry.get("h").merge_summaries()
+            rows = await db.get_messages("h", include_deleted=True)
+            live = [m for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary"
+                    and m.deleted_at is None]
+            live_kinds = [m.metadata.get("summary_kind") for m in live]
+            check(live_kinds == ["L3"], f"L2 + L1 became an L3, then both L3s merged ({live_kinds})")
+            check((await db.get_message(l2.id)).deleted_at is not None
+                  and (await db.get_message(l1.id)).deleted_at is not None, "L2 and L1 were folded")
+            check((await db.get_message(old_l3.id)).deleted_at is not None,
+                  "the old L3 was folded into the final one, not left behind")
+            intermediate = [m for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary"
+                            and {l2.id, l1.id} <= set((m.metadata or {}).get("replaced_message_ids") or [])]
+            check(len(intermediate) == 1, "an intermediate L3 naming L2 and L1 was written")
+            final = live[0]
+            check({old_l3.id, intermediate[0].id} <= set(final.metadata.get("replaced_message_ids") or []),
+                  f"the final L3 names the old L3 and the intermediate ({final.metadata.get('replaced_message_ids')})")
+            cagent_adapter_module._make_model = saved_model_h
 
     finally:
         cagent_adapter_module._make_model = original

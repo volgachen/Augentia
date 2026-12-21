@@ -48,6 +48,9 @@ from app.models.domain import Message, MessageRole, SessionStatus
 
 logger = logging.getLogger("augentia.cagent.store")
 
+# summary_kind of a range_summary that was not given a tier.
+DEFAULT_SUMMARY_KIND = "default"
+
 # CAgent framework status -> SessionStatus written to the DB.
 _STATUS_TO_DB = {
     "RUNNING": SessionStatus.RUNNING,
@@ -256,11 +259,14 @@ class AugentiaStore:
         metadata = dict(message.get("metadata") or {})
         if message.get("name"):
             metadata[_NAME_KEY] = message["name"]
-            if message["name"] == "range_summary" and self.pending_summary_kind:
-                # The tier this summary belongs to (a compress_range call
-                # cannot pass metadata, so the adapter leaves it here).
-                metadata["summary_kind"] = self.pending_summary_kind
+            if message["name"] == "range_summary":
+                # The tier this summary belongs to. A compress_range call
+                # cannot pass metadata, so the adapter leaves the kind here;
+                # without one the summary is the plain "default" tier (rows
+                # written before this key existed read as that too).
+                kind = self.pending_summary_kind
                 self.pending_summary_kind = None
+                metadata.setdefault("summary_kind", kind or DEFAULT_SUMMARY_KIND)
         else:
             # The turn's own input row (summaries are user rows too, but named).
             if self.pending_turn_overrides:

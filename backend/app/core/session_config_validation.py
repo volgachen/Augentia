@@ -87,8 +87,9 @@ def _is_int(value: Any) -> bool:
 def _check_summary_tiers(tiers: Any) -> list[str]:
     """Errors in config.summary_tiers: None, or a list of
     {kind, into?, token_threshold, instruction?} where kind is a non-empty
-    string, into a non-empty string (default kind), token_threshold a positive
-    integer and instruction a string or null."""
+    string or a non-empty list of them (a joint threshold over those kinds),
+    into a non-empty string (default: kind, or the last of a list), token_threshold
+    a positive integer and instruction a string or null."""
     if tiers is None:
         return []
     if not isinstance(tiers, list):
@@ -100,8 +101,13 @@ def _check_summary_tiers(tiers: Any) -> list[str]:
             errors.append(f"{where} must be an object")
             continue
         kind = tier.get("kind")
-        if not isinstance(kind, str) or not kind.strip():
-            errors.append(f"{where}.kind must be a non-empty string")
+        if isinstance(kind, list):
+            if not kind:
+                errors.append(f"{where}.kind must not be an empty list")
+            elif any(not isinstance(k, str) or not k.strip() for k in kind):
+                errors.append(f"{where}.kind must be a list of non-empty strings")
+        elif not isinstance(kind, str) or not kind.strip():
+            errors.append(f"{where}.kind must be a non-empty string or a list of them")
         into = tier.get("into")
         if into is not None and (not isinstance(into, str) or not into.strip()):
             errors.append(f"{where}.into must be a non-empty string or null")

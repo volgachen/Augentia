@@ -20,6 +20,7 @@ from cagent.context import append_messages
 from cagent.images import Image
 from cagent.tools.base import ToolResult
 
+from app.adapters.cagent_store import DEFAULT_SUMMARY_KIND
 from app.adapters.plugin_hooks import ARGS_MODIFIED_KEY
 
 from app.adapters.tools.base import BaseTool, ToolOutput
@@ -208,6 +209,14 @@ def default_turn_compression_instruction(marker: str | None) -> str:
             else NO_MARKER_TURN_COMPRESSION_INSTRUCTION)
 
 
+def _last_kind(kind) -> str | None:
+    """The tier a merge writes into when `into` is not given: the kind, or
+    the last of a list of kinds."""
+    if isinstance(kind, (list, tuple)):
+        return kind[-1] if kind else None
+    return kind
+
+
 def make_agent_class(
     adapter,
     *,
@@ -339,10 +348,12 @@ def make_agent_class(
 
         @classmethod
         def _summary_kind_of(cls, ctx, seg):
-            """summary_kind of the range_summary a segment is, None otherwise."""
+            """summary_kind of the range_summary a segment is; "default" for a
+            row written before the key existed, None for a non-summary."""
             if not seg["range_summary"]:
                 return None
-            return (ctx.messages[seg["start"]].get("metadata") or {}).get("summary_kind")
+            return ((ctx.messages[seg["start"]].get("metadata") or {}).get("summary_kind")
+                    or DEFAULT_SUMMARY_KIND)
 
         @classmethod
         def select_after_last_summary(cls, ctx, kind=None):
@@ -448,10 +459,22 @@ def make_agent_class(
             return await cls.count_context_tokens(messages, [], count_tokens)
 
         @classmethod
+        def _kind_matches(cls, actual, kind):
+            """Whether a summary of kind `actual` is selected by a tier's kind:
+            None selects every kind, a string that kind, a list/tuple/set any
+            of them (a joint threshold over several kinds)."""
+            if kind is None:
+                return True
+            if isinstance(kind, (list, tuple, set)):
+                return actual in kind
+            return actual == kind
+
+        @classmethod
         def _trailing_summary_run(cls, ctx, kind=None):
             """The run of consecutive range_summary segments at the end of the
-            history, cut at the last summary that is not `kind` when a kind is
-            given. Uncompressed turns after the summaries stop the run."""
+            history, cut at the last summary whose kind `kind` does not select
+            (None selects all; a string one kind; a list any of them).
+            Uncompressed turns after the summaries stop the run."""
             segments = cls._own_segments(ctx)
             while segments and not segments[-1]["range_summary"]:
                 segments = segments[:-1]
@@ -459,7 +482,7 @@ def make_agent_class(
             for seg in reversed(segments):
                 if not seg["range_summary"]:
                     break
-                if kind is not None and cls._summary_kind_of(ctx, seg) != kind:
+                if not cls._kind_matches(cls._summary_kind_of(ctx, seg), kind):
                     break
                 run.append(seg)
             return list(reversed(run))
@@ -481,7 +504,9 @@ def make_agent_class(
             """
             tiers = cls.SUMMARY_TIERS
             if tiers:
-                plans = [(tier.get("kind"), tier.get("into") or tier.get("kind"),
+                # into defaults to the kind, or the last of a list of kinds.
+                plans = [(tier.get("kind"),
+                          tier.get("into") or _last_kind(tier.get("kind")),
                           tier.get("token_threshold"), tier.get("instruction"))
                          for tier in tiers]
             elif cls.SUMMARY_TOKEN_THRESHOLD is not None:
@@ -497,7 +522,7 @@ def make_agent_class(
                 merged_kind = into
                 if merged_kind is None:
                     kinds = {cls._summary_kind_of(ctx, seg) for seg in run}
-                    merged_kind = kinds.pop() if len(kinds) == 1 else None
+                    merged_kind = kinds.pop() if len(kinds) == 1 else DEFAULT_SUMMARY_KIND
                 # compress_range reports through ctx; remember what L1 did.
                 applied_before = ctx.compression_applied
                 ctx.compression_applied = False
