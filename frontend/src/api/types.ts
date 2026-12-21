@@ -212,8 +212,12 @@ export interface CompressOptions {
   // Keep the summaries already in the history and compress only what follows
   // the last one. Exclusive with every option above. Result kind is "range";
   // "skipped" with reason "no completed turns after the last summary" when
-  // there is nothing new to compress.
-  after_last_summary?: boolean;
+  // there is nothing new to compress. A summary_kind string (e.g. "daily")
+  // starts after the last summary carrying that kind instead.
+  after_last_summary?: boolean | string;
+  // Label for the range summary this call produces. Blank is rejected (422);
+  // omitted, the new summary takes after_last_summary's kind.
+  summary_kind?: string | null;
 }
 
 export interface CompressResult {
