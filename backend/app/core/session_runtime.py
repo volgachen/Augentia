@@ -55,6 +55,7 @@ def build_adapter(session: Session, agent: AgentTemplate, db: IAgentDatabase | N
                            agent.id, engine)
         config = _with_agent_keys(session_config, agent, (
             "max_steps", "compression_token_threshold", "compression_turn_threshold",
+            "summary_token_threshold", "summary_tiers",
             "turn_compression_tool_call_threshold", "turn_compression_instruction",
             "turn_compression_marker",
             "compression_instruction", "compression_model", "compression_send_tools",
@@ -186,18 +187,20 @@ async def maybe_compress_after_join(runner: SessionRunner, db: IAgentDatabase, s
                 "compression_token_threshold", "compression_turn_threshold"))
         token_threshold = config.get("compression_token_threshold")
         turn_threshold = config.get("compression_turn_threshold")
-        if token_threshold is None and turn_threshold is None:
-            return
+        due = False
         if token_threshold is not None:
             estimate = await runner.estimate_context_tokens()
-            if estimate["context_tokens"] < token_threshold:
-                return
-        if turn_threshold is not None:
+            due = estimate["context_tokens"] >= token_threshold
+        if not due and turn_threshold is not None:
             turns = await runner.turns_after_last_summary()
-            if turns < turn_threshold:
-                return
-        result = await runner.compress(after_last_summary=True)
-        logger.info("compression after join session=%s result=%s", session_id, result.get("status"))
+            due = turns >= turn_threshold
+        if due:
+            result = await runner.compress(after_last_summary=True)
+            logger.info("compression after join session=%s result=%s", session_id, result.get("status"))
+        # Whether or not that ran, the joined result may have made the
+        # accumulated summaries due to merge (runner.compress merges after a
+        # compression; this covers the case where it did not compress).
+        await runner.merge_summaries()
     except Exception:
         logger.exception("compression after join failed session=%s", session_id)
 

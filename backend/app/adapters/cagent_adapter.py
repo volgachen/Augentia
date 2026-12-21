@@ -471,6 +471,8 @@ class CAgentAdapter(BaseAgentAdapter):
             max_steps=int(self._config.get("max_steps", _DEFAULT_MAX_STEPS)),
             compression_token_threshold=self._config.get("compression_token_threshold"),
             compression_turn_threshold=self._config.get("compression_turn_threshold"),
+            summary_token_threshold=self._config.get("summary_token_threshold"),
+            summary_tiers=self._config.get("summary_tiers"),
             turn_compression_tool_call_threshold=self._config.get(
                 "turn_compression_tool_call_threshold"),
             turn_compression_instruction=self._config.get("turn_compression_instruction"),
@@ -851,7 +853,8 @@ class CAgentAdapter(BaseAgentAdapter):
                        instruction: str | None = None,
                        until: datetime | None = None,
                        span: tuple[str, str] | None = None,
-                       after_last_summary: bool = False) -> dict:
+                       after_last_summary: bool | str = False,
+                       summary_kind: str | None = None) -> dict:
         """Manually compress this session's history in place (CAgent compress_session).
 
         Same summarizer and image handling as threshold-triggered compression.
@@ -871,7 +874,8 @@ class CAgentAdapter(BaseAgentAdapter):
         if self._agent_cls is None or self._store is None or self._compression_model is None:
             return {"status": "failed", "reason": "engine is not started"}
         if after_last_summary:
-            return await self._compress_after_last_summary(instruction)
+            return await self._compress_after_last_summary(
+                instruction, after_last_summary=after_last_summary, summary_kind=summary_kind)
         options = {k: v for k, v in (("since", since), ("until", until), ("span", span),
                                      ("instruction", instruction)) if v is not None}
         try:
@@ -881,20 +885,47 @@ class CAgentAdapter(BaseAgentAdapter):
             )
         except ValueError as exc:
             return {"status": "skipped", "reason": str(exc)}
-        return self._compress_result(ctx)
+        result = self._compress_result(ctx)
+        if result.get("status") == "compressed":
+            await self._merge_summaries(instruction)
+        return result
 
-    async def _compress_after_last_summary(self, instruction: str | None) -> dict:
-        """The incremental range: completed turns after the last range_summary
-        become one new range_summary; earlier summaries stay.
+    async def merge_summaries(self) -> None:
+        """Public entry for the runner: fold accumulated range summaries."""
+        await self._merge_summaries(None)
+
+    async def _merge_summaries(self, instruction: str | None = None) -> None:
+        """Fold accumulated range summaries (SessionAgent.merge_summaries) on
+        the session's current history. Best effort: a failure is logged."""
+        from cagent import Context
+
+        try:
+            ctx = Context(self.session_id, system_prompt=self._system_prompt or "",
+                          token_count_is_estimate=True, tool_image_limit=self._tool_image_limit)
+            ctx.add_messages(await self._store.list_messages(self.session_id))
+            ctx.stop("completed")
+            await self._agent_cls.merge_summaries(self._store, ctx, self._compression_model,
+                                                  instruction=instruction)
+        except Exception:
+            logger.exception("summary merge failed session=%s", self.session_id)
+
+    async def _compress_after_last_summary(self, instruction: str | None,
+                                           after_last_summary=True, summary_kind: str | None = None) -> dict:
+        """The incremental range: what follows the last range_summary (of any
+        kind, or of kind `after_last_summary` when that is a string) becomes
+        one new range_summary; earlier summaries stay.
 
         Mirrors CAgent's compress_session around SessionAgent's selection
         (status check, RUNNING while it runs, the prior status back when
-        nothing was compressed), but ends in compress_range directly.
+        nothing was compressed), but ends in compress_range directly. The new
+        summary is labelled summary_kind: the explicit one, else the kind
+        the selection started after.
         """
         from cagent import Context
         from cagent.storage import maybe_await
 
         agent_cls, store = self._agent_cls, self._store
+        kind = after_last_summary if isinstance(after_last_summary, str) else None
         session = await maybe_await(store.get_session(self.session_id))
         if session["deleted_at"] is not None or session["status"] not in ("IDLE", "FAILED"):
             return {"status": "skipped", "reason": "External compression requires an idle session"}
@@ -902,18 +933,23 @@ class CAgentAdapter(BaseAgentAdapter):
                       token_count_is_estimate=True, tool_image_limit=self._tool_image_limit)
         ctx.restore_status = session["status"] if session["status"] != "IDLE" else None
         ctx.add_messages(await maybe_await(store.list_messages(self.session_id)))
-        selected = agent_cls.select_after_last_summary(ctx)
+        selected = agent_cls.select_after_last_summary(ctx, kind)
         if selected is None:
             return {"status": "skipped",
                     "reason": ctx.compression_skip_reason or "no completed turns after the last summary"}
         ctx.stop("completed")
         await maybe_await(store.set_status(self.session_id, "RUNNING"))
+        store.pending_summary_kind = summary_kind or kind
         try:
             await agent_cls.compress_range(store, ctx, self._compression_model, *selected,
                                            instruction=instruction or agent_cls.COMPRESSION_INSTRUCTION)
         finally:
+            store.pending_summary_kind = None
             await agent_cls.post_run_turn(store, ctx)
-        return self._compress_result(ctx)
+        result = self._compress_result(ctx)
+        if result.get("status") == "compressed":
+            await self._merge_summaries(instruction)
+        return result
 
     def _compress_result(self, ctx) -> dict:
         """The API result for a finished compress_session / compress_range ctx."""

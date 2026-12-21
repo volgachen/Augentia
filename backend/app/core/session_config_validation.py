@@ -41,6 +41,8 @@ RUNTIME_KEYS = (
     "compression_token_threshold",
     "compression_turn_threshold",
     "turn_compression_tool_call_threshold",
+    "summary_token_threshold",
+    "summary_tiers",
     "turn_compression_instruction",
     "turn_compression_marker",
     "compression_instruction",
@@ -71,6 +73,7 @@ _NULLABLE_POSITIVE_INTS = (
     "compression_token_threshold",
     "compression_turn_threshold",
     "turn_compression_tool_call_threshold",
+    "summary_token_threshold",
 )
 _BOOLS = ("vision", "compression_send_tools")
 _IMAGE_DETAILS = ("low", "high", "auto")
@@ -79,6 +82,39 @@ _IMAGE_MODES = ("inline", "user_message")
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_summary_tiers(tiers: Any) -> list[str]:
+    """Errors in config.summary_tiers: None, or a list of
+    {kind, into?, token_threshold, instruction?} where kind is a non-empty
+    string, into a non-empty string (default kind), token_threshold a positive
+    integer and instruction a string or null."""
+    if tiers is None:
+        return []
+    if not isinstance(tiers, list):
+        return ["config.summary_tiers must be a list or null"]
+    errors: list[str] = []
+    for index, tier in enumerate(tiers):
+        where = f"config.summary_tiers[{index}]"
+        if not isinstance(tier, dict):
+            errors.append(f"{where} must be an object")
+            continue
+        kind = tier.get("kind")
+        if not isinstance(kind, str) or not kind.strip():
+            errors.append(f"{where}.kind must be a non-empty string")
+        into = tier.get("into")
+        if into is not None and (not isinstance(into, str) or not into.strip()):
+            errors.append(f"{where}.into must be a non-empty string or null")
+        threshold = tier.get("token_threshold")
+        if not _is_int(threshold) or threshold < 1:
+            errors.append(f"{where}.token_threshold must be a positive integer")
+        instruction = tier.get("instruction")
+        if instruction is not None and not isinstance(instruction, str):
+            errors.append(f"{where}.instruction must be a string or null")
+        unknown = sorted(set(tier) - {"kind", "into", "token_threshold", "instruction"})
+        if unknown:
+            errors.append(f"{where} has unknown key(s) {unknown}")
+    return errors
 
 
 def check_session_config(config: Any) -> None:
@@ -147,6 +183,8 @@ def check_session_config(config: Any) -> None:
         validate_api_format(config.get("compression_api_format"), "config.compression_api_format")
     except ValueError as e:
         errors.append(str(e))
+
+    errors.extend(_check_summary_tiers(config.get("summary_tiers")))
 
     for key in ("model_params", "compression_model_params"):
         if config.get(key) is None:

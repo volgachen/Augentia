@@ -152,7 +152,13 @@ class CompressRequest(BaseModel):
     # Compress the completed turns after the last range_summary into one new
     # range_summary, leaving earlier summaries in place (the incremental mode
     # the threshold uses). Excludes since / hours / until and the span.
-    after_last_summary: bool = False
+    # True: after the last range_summary of any kind. A non-empty string
+    # (e.g. "daily"): after the last range_summary whose summary_kind is it,
+    # so lower-tier summaries (hourly) can be folded into a higher one.
+    after_last_summary: bool | str = False
+    # Label for the range_summary this call writes (metadata.summary_kind);
+    # with after_last_summary="daily" the default is "daily". Blank -> 422.
+    summary_kind: str | None = None
 
 
 class RetryMessageRequest(BaseModel):
@@ -1740,6 +1746,21 @@ def _deletion_group(messages: list, index: int) -> list[str]:
     return ids
 
 
+def _after_last_summary_kind(value) -> bool | str | None:
+    """CompressRequest.after_last_summary normalised: False, True, or the kind
+    string to start after; None when the value is invalid (blank)."""
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        kind = value.strip()
+        if kind.lower() in ("true", "false"):
+            return kind.lower() == "true"
+        return kind or None
+    return None
+
+
 @router.post("/{session_id}/compress")
 async def compress_session(
     session_id: str,
@@ -1761,7 +1782,13 @@ async def compress_session(
     of whole turns into a range summary in its place.
     """
     body = body or CompressRequest()
-    if body.after_last_summary and (body.since is not None or body.hours is not None
+    after_kind = _after_last_summary_kind(body.after_last_summary)
+    if after_kind is None:
+        raise HTTPException(status_code=422, detail="after_last_summary must be true or a non-empty kind")
+    summary_kind = (body.summary_kind or "").strip() or None
+    if body.summary_kind is not None and summary_kind is None:
+        raise HTTPException(status_code=422, detail="summary_kind must be a non-empty string")
+    if after_kind is not False and (body.since is not None or body.hours is not None
                                     or body.until is not None
                                     or body.from_message_id is not None
                                     or body.through_message_id is not None):
@@ -1803,8 +1830,11 @@ async def compress_session(
         options["instruction"] = instruction
     if span is not None:
         options["span"] = span
-    if body.after_last_summary:
-        options["after_last_summary"] = True
+    if after_kind is not False:
+        # True (any kind) or the kind string to start after.
+        options["after_last_summary"] = after_kind
+    if summary_kind is not None:
+        options["summary_kind"] = summary_kind
     try:
         session = await db.get_session(session_id)
         agent = await db.get_agent(session.agent_id)

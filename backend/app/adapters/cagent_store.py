@@ -145,6 +145,9 @@ class AugentiaStore:
         self.pending_turn_overrides: dict | None = None
         # Extra metadata merged into the next turn input row (plugin_label, ...).
         self.pending_user_metadata: dict | None = None
+        # Set by the adapter around a range compression: the kind to record on
+        # the range_summary it writes (metadata.summary_kind), None for none.
+        self.pending_summary_kind: str | None = None
         # Set by the adapter's model wrapper after each agent-model call: that
         # response's details (usage, model, finish_reason, id, latency_ms).
         # CAgent saves the reply right after the call, so the next saved row
@@ -253,6 +256,11 @@ class AugentiaStore:
         metadata = dict(message.get("metadata") or {})
         if message.get("name"):
             metadata[_NAME_KEY] = message["name"]
+            if message["name"] == "range_summary" and self.pending_summary_kind:
+                # The tier this summary belongs to (a compress_range call
+                # cannot pass metadata, so the adapter leaves it here).
+                metadata["summary_kind"] = self.pending_summary_kind
+                self.pending_summary_kind = None
         else:
             # The turn's own input row (summaries are user rows too, but named).
             if self.pending_turn_overrides:

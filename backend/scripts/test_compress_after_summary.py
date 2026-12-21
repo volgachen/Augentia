@@ -283,6 +283,238 @@ async def main() -> int:
                              if (m.metadata or {}).get("borrowed_from")]
             check(not covered & {m.id for m in borrowed_rows},
                   "the branch's summary replaced no borrowed row")
+
+            # ---- summary_kind labels, per-kind selection, L2 merging ----
+
+            section("A. summary_kind is recorded and survives an edit")
+            k_agent = await db.create_agent(AgentTemplate(
+                name="kind", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}}, openai_model="test-model"))
+            await db.create_session(k_agent.id, working_dir=tmp, session_id="k")
+            await build_runner(await db.get_session("k"), k_agent, db, registry)
+            kr = registry.get("k")
+            await kr.submit("k one")
+            await wait_idle(kr)
+            r = await compress_session("k", CompressRequest(after_last_summary=True, summary_kind="hourly"),
+                                       db=db, registry=registry)
+            check(r["status"] == "compressed", f"hourly summary written ({r})")
+            rows = await db.get_messages("k", include_deleted=True)
+            hourly = next(m for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary")
+            check((hourly.metadata or {}).get("summary_kind") == "hourly",
+                  f"metadata.summary_kind == 'hourly' ({(hourly.metadata or {}).get('summary_kind')!r})")
+            from app.routers.sessions import edit_message, EditMessageRequest
+            edited = await edit_message("k", hourly.id, EditMessageRequest(content="hourly edited"),
+                                        db=db, registry=registry)
+            check((edited.metadata or {}).get("summary_kind") == "hourly",
+                  "an edited summary keeps its summary_kind")
+            from fastapi import HTTPException
+            try:
+                await compress_session("k", CompressRequest(after_last_summary=True, summary_kind="   "),
+                                       db=db, registry=registry)
+                check(False, "blank summary_kind was accepted")
+            except HTTPException as e:
+                check(e.status_code == 422, f"blank summary_kind -> 422 ({e.status_code})")
+            try:
+                await compress_session("k", CompressRequest(after_last_summary="   "), db=db, registry=registry)
+                check(False, "blank after_last_summary was accepted")
+            except HTTPException as e:
+                check(e.status_code == 422, f"blank after_last_summary -> 422 ({e.status_code})")
+
+            section("B. after_last_summary='daily' folds the hourly summaries after the last daily")
+            b_agent = await db.create_agent(AgentTemplate(
+                name="tiers-b", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}}, openai_model="test-model"))
+            await db.create_session(b_agent.id, working_dir=tmp, session_id="b")
+            await build_runner(await db.get_session("b"), b_agent, db, registry)
+
+            async def end_mark(sid, turn_id, at):
+                await db.add_message(sid, MessageRole.MARK, json.dumps({"name": "turn_end", "metadata": {
+                    "turn_id": turn_id, "stop_reason": "completed", "turn_compression_applied": False,
+                    "num_tokens": 1, "token_count_is_estimate": True, "token_count_error": None,
+                    "usage": []}, "content": ""}), created_at=at)
+
+            async def seed_summary(sid, content, kind, at_hours):
+                return await db.add_message(
+                    sid, MessageRole.USER, content, created_at=T0 + timedelta(hours=at_hours),
+                    metadata={"cagent_name": "range_summary", "replaced_message_ids": [],
+                              "since": T0.isoformat(), "through_message_id": None, "summary_kind": kind})
+
+            await db.add_message("b", MessageRole.USER, "b user", created_at=T0 + timedelta(hours=1))
+            await end_mark("b", "tb1", T0 + timedelta(hours=1, seconds=2))
+            d1 = await seed_summary("b", "D1 daily summary", "daily", 3)
+            h1 = await seed_summary("b", "H1 hourly summary", "hourly", 5)
+            h2 = await seed_summary("b", "H2 hourly summary", "hourly", 7)
+            t1 = await db.add_message("b", MessageRole.USER, "T1 user", created_at=T0 + timedelta(hours=9))
+            await db.add_message("b", MessageRole.AGENT, json.dumps({"role": "assistant", "content": "T1 reply"}),
+                                 created_at=T0 + timedelta(hours=9, seconds=1))
+            await end_mark("b", "tb9", T0 + timedelta(hours=9, seconds=2))
+            r = await compress_session("b", CompressRequest(after_last_summary="daily", summary_kind="daily"),
+                                       db=db, registry=registry)
+            check(r["status"] == "compressed" and r["kind"] == "range", f"daily fold ran ({r})")
+            live = [m for m in await db.get_messages("b") if (m.metadata or {}).get("cagent_name") == "range_summary"]
+            kinds = sorted((m.metadata or {}).get("summary_kind") for m in live)
+            check(kinds == ["daily", "daily"], f"D1 kept and one new daily ({kinds})")
+            d2 = next(m for m in live if m.id != d1.id)
+            check((await db.get_message(d1.id)).deleted_at is None, "D1 is still live")
+            replaced = set(d2.metadata.get("replaced_message_ids") or [])
+            check({h1.id, h2.id, t1.id} <= replaced,
+                  f"D2 covers H1, H2 and T1 ({sorted(i[:8] for i in replaced)})")
+            check(d1.id not in replaced, "D1 was not folded")
+            await registry.get("b").submit("b next")
+            await wait_idle(registry.get("b"))
+            model_view = [m["content"] for m in seen[-1] if m.get("role") == "user"]
+            summaries_in_view = [c for c in model_view if c.startswith(("D1", "D2", "H", "SUMMARY"))]
+            check(summaries_in_view[:2] == ["D1 daily summary", d2.content],
+                  f"the model sees [D1, D2] ({summaries_in_view})")
+
+            section("C. single summary_token_threshold merges two summaries automatically")
+            # Hourly summaries written one after another (each after_last_summary
+            # call covers the turns since the previous one), so they sit in a
+            # row; once their tokens reach summary_token_threshold they merge.
+            c_agent = await db.create_agent(AgentTemplate(
+                name="sum-th", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}, "summary_token_threshold": 40},
+                openai_model="test-model"))
+            async def summarizer_c(*, messages, tools, tool_choice=None):
+                # ~35 tokens each: two reach the 40 threshold, one does not.
+                last = next((m["content"] for m in reversed(messages)
+                             if m.get("role") == "user" and isinstance(m["content"], str)), "")
+                if last.startswith("Summarize"):
+                    return {"content": "x" * 45}
+                return {"content": f"re: {last}"}
+
+            saved_model_c = cagent_adapter_module._make_model
+            cagent_adapter_module._make_model = lambda client, name: summarizer_c
+            await db.create_session(c_agent.id, working_dir=tmp, session_id="c")
+            await build_runner(await db.get_session("c"), c_agent, db, registry)
+            cr = registry.get("c")
+
+            async def hourly_summary():
+                await cr.submit("c turn " + "y" * 120)
+                await wait_idle(cr)
+                r = await compress_session("c", CompressRequest(after_last_summary=True,
+                                                               summary_kind="hourly"),
+                                           db=db, registry=registry)
+                return r
+            r1 = await hourly_summary()
+            check(r1["status"] == "compressed", f"first hourly written ({r1['status']})")
+            r2 = await hourly_summary()
+            check(r2["status"] == "compressed", f"second hourly written ({r2['status']})")
+            live = [m for m in await db.get_messages("c") if (m.metadata or {}).get("cagent_name") == "range_summary"]
+            check(len(live) == 1, f"two hourlies over the threshold merged into one ({len(live)})")
+            folded = [m for m in await db.get_messages("c", include_deleted=True)
+                      if (m.metadata or {}).get("cagent_name") == "range_summary"
+                      and (m.metadata or {}).get("compressed_by")]
+            check(len(folded) == 2, f"both hourlies were folded under it ({len(folded)})")
+            check(all((m.metadata or {}).get("summary_kind") == "hourly" for m in folded),
+                  "the merged rows keep their kind")
+            merged = live[0]
+            check((merged.metadata or {}).get("summary_kind") == "hourly",
+                  "a merge of same-kind summaries keeps that kind")
+            # Below the threshold: a third hourly stays separate.
+            r3 = await hourly_summary()
+            live = [m for m in await db.get_messages("c") if (m.metadata or {}).get("cagent_name") == "range_summary"]
+            # The merged summary plus the new one is again over the threshold,
+            # so they fold once more: always one live summary at this size.
+            check(r3["status"] == "compressed" and len(live) == 1,
+                  f"the third hourly folds into the merged one ({len(live)})")
+            cagent_adapter_module._make_model = saved_model_c
+
+            section("D. summary_tiers cascade hourly -> daily -> archive")
+            # Hourly summaries written one after another (manual calls with
+            # summary_kind=hourly). Two of them reach the hourly tier's
+            # threshold and merge into a daily; two dailies reach the daily
+            # tier's threshold and merge into an archive, in the same pass.
+            d_agent = await db.create_agent(AgentTemplate(
+                name="tiers", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {},
+                        "summary_tiers": [
+                            {"kind": "hourly", "into": "daily", "token_threshold": 60},
+                            {"kind": "daily", "into": "archive", "token_threshold": 60},
+                        ]},
+                openai_model="test-model"))
+
+            async def summarizer_tiered(*, messages, tools, tool_choice=None):
+                # ~35 tokens a summary: two hourly (70) cross 60, two daily
+                # (70) do not cross 120 until a third one joins.
+                last = next((m["content"] for m in reversed(messages)
+                             if m.get("role") == "user" and isinstance(m["content"], str)), "")
+                if last.startswith("Summarize"):
+                    return {"content": "x" * 45}
+                return {"content": f"re: {last}"}
+
+            saved_model = cagent_adapter_module._make_model
+            cagent_adapter_module._make_model = lambda client, name: summarizer_tiered
+            try:
+                await db.create_session(d_agent.id, working_dir=tmp, session_id="d")
+                await build_runner(await db.get_session("d"), d_agent, db, registry)
+                dr = registry.get("d")
+
+                async def hourly():
+                    await dr.submit("d turn " + "y" * 120)
+                    await wait_idle(dr)
+                    return await compress_session("d", CompressRequest(after_last_summary=True,
+                                                                      summary_kind="hourly"),
+                                                  db=db, registry=registry)
+
+                async def kinds_live():
+                    rows = await db.get_messages("d")
+                    return sorted(((m.metadata or {}).get("summary_kind") or ""
+                                   for m in rows if (m.metadata or {}).get("cagent_name") == "range_summary"))
+
+                await hourly()
+                await hourly()
+                live_kinds = await kinds_live()
+                check(live_kinds == ["daily"], f"two hourlies merged into one daily ({live_kinds})")
+                await hourly()
+                live_kinds = await kinds_live()
+                check(live_kinds == ["daily", "hourly"],
+                      f"one hourly after the daily stays ({live_kinds})")
+                await hourly()
+                live_kinds = await kinds_live()
+                # The second daily was produced and immediately merged with the
+                # first (both over the daily threshold): one archive remains.
+                # Two dailies (70 tokens) cross 60: they cascade into an archive
+                # in the same pass that produced the second daily.
+                check(live_kinds == ["archive"], f"two dailies cascaded into an archive ({live_kinds})")
+            finally:
+                cagent_adapter_module._make_model = saved_model
+
+            section("E. config validation for the two new keys")
+            from app.core.session_config_validation import check_session_config, SessionConfigError
+
+            def valid(cfg):
+                try:
+                    check_session_config(cfg)
+                    return True
+                except SessionConfigError:
+                    return False
+
+            check(valid({"summary_token_threshold": 10}), "summary_token_threshold: positive int ok")
+            check(valid({"summary_token_threshold": None}), "summary_token_threshold: null ok")
+            check(not valid({"summary_token_threshold": 0}), "summary_token_threshold: 0 rejected")
+            check(not valid({"summary_token_threshold": "10"}), "summary_token_threshold: string rejected")
+            check(valid({"summary_tiers": [{"kind": "hourly", "into": "daily", "token_threshold": 10}]}),
+                  "summary_tiers: full tier ok")
+            check(valid({"summary_tiers": [{"kind": "hourly", "token_threshold": 10}]}),
+                  "summary_tiers: into defaults to kind")
+            check(not valid({"summary_tiers": [{"kind": "", "token_threshold": 10}]}),
+                  "summary_tiers: blank kind rejected")
+            check(not valid({"summary_tiers": [{"kind": "h", "token_threshold": 0}]}),
+                  "summary_tiers: zero threshold rejected")
+            check(not valid({"summary_tiers": [{"kind": "h", "token_threshold": 10, "into": ""}]}),
+                  "summary_tiers: blank into rejected")
+            check(not valid({"summary_tiers": [{"kind": "h", "token_threshold": 10, "instruction": 5}]}),
+                  "summary_tiers: non-string instruction rejected")
+            check(not valid({"summary_tiers": [{"kind": "h", "token_threshold": 10, "bogus": 1}]}),
+                  "summary_tiers: unknown key rejected")
+            check(not valid({"summary_tiers": "hourly"}), "summary_tiers: non-list rejected")
+            check(valid({"summary_tiers": None}), "summary_tiers: null ok")
+
     finally:
         cagent_adapter_module._make_model = original
         for sid in list(getattr(registry, "_runners", {})):
