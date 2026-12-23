@@ -35,5 +35,5 @@ def browser_agent_template() -> AgentTemplate:
         # execution AND the plugin's own confirmation layer is auto-accepted on
         # the host side, so TOOL_CONFIRM is the only human checkpoint on actions
         # taken in the user's logged-in browser.
-        config={},
+        config={"compression_token_threshold": 600000},
     )

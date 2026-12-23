@@ -19,6 +19,7 @@ Each exits 0 on success, nonzero on failure — so they compose in CI or a shell
 
 | Script | What it checks | External deps |
 |---|---|---|
+| `reset_db.py` | Not a test. Empties the runtime tables (sessions, messages, tasks, prompt versions of sessions) and `AUGENTIA_HOME/sessions/`, `attachments/`; keeps `agents` and everything under `plugins/`, `plugin_settings.json`, `plugin_data/`. `--reseed` also rewrites the agent templates from the seed. Prints the plan and asks for `yes` first; `--yes` skips the prompt. SQLite and MySQL. `test_reset_db.py` covers it on a temp database. | the database named in `.env` |
 | `test_tools_direct.py` | Each registered tool's `.execute()` returns non-empty output | network (arxiv, duckduckgo) |
 | `test_tool_bash.py` | `bash` tool branches: normal, timeout, truncation, background | none |
 | `test_tool_read.py` | `read` tool branches: full, offset, limit, truncation, missing file | none |

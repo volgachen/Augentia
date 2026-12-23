@@ -112,6 +112,7 @@ SEED_AGENT_ROWS: list[dict[str, Any]] = [
         "tool_names": _SEED_TOOLS,
         "openai_model": "gpt-5.5",
         "openai_base_url": None,
+        "config": {"compression_token_threshold": 600000},
     },
     {
         "id": "work-assistant",
@@ -122,6 +123,7 @@ SEED_AGENT_ROWS: list[dict[str, Any]] = [
         "tool_names": _WORK_ASSISTANT_TOOLS,
         "openai_model": "deepseek-flash",
         "openai_base_url": None,
+        "config": {"compression_token_threshold": 600000},
     },
 ]
 
