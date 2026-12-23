@@ -115,7 +115,7 @@ async def main() -> int:
         good = dict(nulls)
         good["compression_turn_threshold"] = 3
         good["tool_image_mode"] = "user_message"
-        returned = await _save_session_config("s", good, good, registry, get_plugin_host(), agent)
+        returned = await _save_session_config("s", good, good, agent, registry, get_plugin_host())
         on_disk = json.loads(session_config_path("s").read_text(encoding="utf-8"))
         check(on_disk.get("compression_turn_threshold") == 3, "the edit is on disk")
         check(on_disk.get("tool_image_mode") == "user_message", "the image mode is on disk")
@@ -137,7 +137,7 @@ async def main() -> int:
         from fastapi import HTTPException
         try:
             await _save_session_config("s2", {"version": 1, "max_steps": 4}, {"version": 1},
-                                       registry, get_plugin_host(), bad_agent)
+                                       bad_agent, registry, get_plugin_host())
             check(False, "a merged config with a bad agent value was accepted")
         except HTTPException as e:
             check(e.status_code == 400, f"merged-config problem -> 400 ({e.status_code})")
@@ -163,7 +163,7 @@ async def main() -> int:
         new = {"version": 1, "compression_turn_threshold": 9,
                "plugins": {"demo": {"config": {"token": "real-secret"}}}}
         try:
-            await _save_session_config("s3", new, new, registry, get_plugin_host(), agent)
+            await _save_session_config("s3", new, new, agent, registry, get_plugin_host())
             check(False, "a save whose reload fails was accepted")
         except HTTPException as e:
             check(e.status_code == 400, f"reload failure -> 400, not 500 ({e.status_code})")
@@ -188,7 +188,7 @@ async def main() -> int:
         path4.unlink()
         try:
             await _save_session_config("s4", {"version": 1}, {"version": 1},
-                                       registry, get_plugin_host(), agent)
+                                       agent, registry, get_plugin_host())
         except HTTPException:
             pass
         check(not path4.exists(), "the newly written file was removed again")
