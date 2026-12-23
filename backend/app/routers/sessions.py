@@ -645,6 +645,78 @@ async def update_session_model(
             **_model_view(session, agent)}
 
 
+class SetSessionParentRequest(BaseModel):
+    # None detaches the session (it becomes top-level), the same as DELETE.
+    parent_session_id: str | None = None
+
+
+@router.put("/{session_id}/parent", response_model=Session)
+async def set_parent(
+    session_id: str,
+    body: SetSessionParentRequest,
+    db: IAgentDatabase = Depends(get_db),
+):
+    """Make the session a child of parent_session_id, or top-level when None.
+
+    Only the link changes: both sessions, their history, working directories
+    and system prompt snapshots are untouched. The parent's list_subagents
+    shows the session from now on (or stops showing it, when detached).
+
+    Setting the parent a session already has is a no-op. Refused with 400
+    when a session would become its own parent, or when the new parent is
+    one of the session's own descendants — that would make a cycle, and
+    every walk up the parent chain (list_subagents, the handover checks,
+    the UI tree) would loop.
+    """
+    try:
+        session = await db.get_session(session_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    new_parent_id = body.parent_session_id
+    if new_parent_id is None:
+        if session.parent_session_id is None:
+            return session
+        logger.info("detach parent session=%s parent=%s", session_id, session.parent_session_id)
+        return await db.update_session_parent(session_id, None)
+
+    if new_parent_id == session_id:
+        raise HTTPException(status_code=400, detail="session cannot be its own parent")
+    try:
+        parent = await db.get_session(new_parent_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"parent_session_id '{new_parent_id}' not found",
+        )
+
+    # Walk up from the new parent. Meeting session_id means that parent is
+    # one of the session's own descendants, so linking under it closes a
+    # loop. visited guards against a cycle already in the table; a deleted
+    # ancestor (KeyError) simply ends the walk — nothing above it can be
+    # the session, or it would have been reached before the deletion.
+    visited: set[str] = set()
+    ancestor = parent
+    while ancestor is not None:
+        if ancestor.id == session_id:
+            raise HTTPException(
+                status_code=400,
+                detail="cannot set parent_session_id: would create a cycle",
+            )
+        if ancestor.id in visited or ancestor.parent_session_id is None:
+            break
+        visited.add(ancestor.id)
+        try:
+            ancestor = await db.get_session(ancestor.parent_session_id)
+        except KeyError:
+            break
+
+    if session.parent_session_id == new_parent_id:
+        return session
+    logger.info("set parent session=%s parent=%s", session_id, new_parent_id)
+    return await db.update_session_parent(session_id, new_parent_id)
+
+
 @router.delete("/{session_id}/parent", response_model=Session)
 async def unlink_parent(
     session_id: str,
