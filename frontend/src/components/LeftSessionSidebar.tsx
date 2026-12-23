@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useStore } from "../store/sessions";
+import { useToastStore } from "../store/toasts";
 import type { Session, SessionStatus } from "../api/types";
 import { statusLabel, statusTitle } from "./statusLabel";
 
@@ -105,12 +106,21 @@ const WIDTH_CLASS = "w-[272px]";
  */
 export default function LeftSessionSidebar() {
   const sessions = useStore((s) => s.sessions);
+  const reparentSession = useStore((s) => s.reparentSession);
+  const upsertToast = useToastStore((s) => s.upsertToast);
   const navigate = useNavigate();
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  // The session being dragged, and the row / zone it would drop on.
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | "detach" | null>(null);
   const hideTimer = useRef<number | null>(null);
+  // Mirrors draggingId for handlers that act in the same tick as the state
+  // change: dragend clears the state and then must schedule the hide, which
+  // the state check would still block because React has not re-rendered yet.
+  const draggingRef = useRef<string | null>(null);
 
   const currentId = location.pathname.match(/^\/console\/(.+)$/)?.[1];
   const roots = useMemo(() => buildTree(Object.values(sessions)), [sessions]);
@@ -126,7 +136,9 @@ export default function LeftSessionSidebar() {
     setOpen(true);
   };
   const hideLater = () => {
-    if (pinned) return;
+    // A drag fires mouseleave on its own (the pointer is "grabbed"),
+    // which would collapse the panel mid-drag. Stay open until drop.
+    if (pinned || draggingRef.current !== null) return;
     clearHide();
     hideTimer.current = window.setTimeout(() => {
       hideTimer.current = null;
@@ -134,6 +146,159 @@ export default function LeftSessionSidebar() {
     }, AUTO_HIDE_MS);
   };
   useEffect(() => clearHide, []);
+
+  // True when `candidate` sits anywhere under `ancestor` in the parent chain.
+  const isDescendant = (ancestor: string, candidate: string): boolean => {
+    const parentOf = new Map(
+      Object.values(sessions).map((e) => [e.session.id, e.session.parent_session_id]),
+    );
+    let steps = 0;
+    for (let pid = parentOf.get(candidate); pid; pid = parentOf.get(pid)) {
+      if (pid === ancestor) return true;
+      // Bounded by the session count, so a cycle cannot spin forever.
+      if (++steps > parentOf.size) break;
+    }
+    return false;
+  };
+
+  // Targets the dragged session may not be dropped on: itself, its own
+  // descendants (that would make a cycle) and its current parent (it is
+  // already that session's child).
+  const forbidden = useMemo(() => {
+    const blocked = new Set<string>();
+    if (!draggingId) return blocked;
+    const parentOf = new Map(
+      Object.values(sessions).map((e) => [e.session.id, e.session.parent_session_id]),
+    );
+    blocked.add(draggingId);
+    blocked.add(parentOf.get(draggingId) ?? "");
+    // Walk down from the dragged session; bounded by the session count so a
+    // cycle in parent_session_id cannot spin forever.
+    const kids = new Map<string, string[]>();
+    for (const [id, pid] of parentOf) {
+      if (!pid) continue;
+      const arr = kids.get(pid) ?? [];
+      arr.push(id);
+      kids.set(pid, arr);
+    }
+    const queue = [draggingId];
+    while (queue.length && blocked.size <= parentOf.size + 2) {
+      const id = queue.shift() as string;
+      for (const kid of kids.get(id) ?? []) {
+        if (!blocked.has(kid)) {
+          blocked.add(kid);
+          queue.push(kid);
+        }
+      }
+    }
+    blocked.delete("");
+    return blocked;
+  }, [draggingId, sessions]);
+
+  const titleOf = (id: string) =>
+    sessions[id]?.session.title?.trim() || `${id.slice(0, 8)}…`;
+
+  // Apply a re-parent, then offer to undo it. No confirm dialog: the toast's
+  // action puts the tree back with one click.
+  const applyReparent = (id: string, parentId: string | null) => {
+    const prevParentId = sessions[id]?.session.parent_session_id ?? null;
+    const name = titleOf(id);
+    const target = parentId === null ? null : titleOf(parentId);
+    reparentSession(id, parentId)
+      .then(() => {
+        if (parentId) {
+          // Show what was just dropped in.
+          setCollapsed((cur) => {
+            if (!cur.has(parentId)) return cur;
+            const next = new Set(cur);
+            next.delete(parentId);
+            return next;
+          });
+        }
+        upsertToast({
+          id: `reparent:${id}:${Date.now()}`,
+          sessionId: id,
+          title: "会话层级已更新",
+          message: target ? `已将「${name}」设为「${target}」的子会话` : `已将「${name}」脱离为顶层会话`,
+          status: "INFO",
+          action: {
+            label: "撤销",
+            onClick: () => {
+              void reparentSession(id, prevParentId).catch(() => {
+                upsertToast({
+                  id: `reparent-undo-failed:${id}:${Date.now()}`,
+                  sessionId: id,
+                  title: "撤销失败",
+                  message: `无法把「${name}」恢复原位`,
+                  status: "ERROR",
+                });
+              });
+            },
+          },
+        });
+      })
+      .catch((e) => {
+        // The tree is unchanged: the store only writes the new session after
+        // the request succeeds.
+        upsertToast({
+          id: `reparent-failed:${id}:${Date.now()}`,
+          sessionId: id,
+          title: "无法更改层级",
+          message: (e as Error).message,
+          status: "ERROR",
+        });
+      });
+  };
+
+  const onRowDragStart = (e: React.DragEvent, id: string) => {
+    e.dataTransfer.setData("text/plain", id);
+    e.dataTransfer.effectAllowed = "move";
+    clearHide();
+    draggingRef.current = id;
+    setDraggingId(id);
+    setDropTarget(null);
+  };
+
+  const onRowDragEnd = () => {
+    draggingRef.current = null;
+    draggingRef.current = null;
+    setDraggingId(null);
+    setDropTarget(null);
+    // A drag that ended outside the panel must still close it.
+    if (!pinned) hideLater();
+  };
+
+  const onRowDragOver = (e: React.DragEvent, id: string) => {
+    if (!draggingId || forbidden.has(id)) {
+      e.dataTransfer.dropEffect = "none";
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (dropTarget !== id) setDropTarget(id);
+  };
+
+  const onRowDrop = (e: React.DragEvent, id: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    // Prefer the ref: dragstart sets it synchronously, while the state can
+    // still be stale when a drop arrives in the same tick.
+    const dragged = draggingRef.current ?? e.dataTransfer.getData("text/plain");
+    draggingRef.current = null;
+    setDraggingId(null);
+    setDropTarget(null);
+    if (!dragged) return;
+    // Re-check against the dragged id itself rather than trusting `forbidden`,
+    // which is derived from state that may lag behind this event.
+    if (dragged === id) return;
+    if (isDescendant(dragged, id)) return;
+    if (sessions[dragged]?.session.parent_session_id === id) return;
+    applyReparent(dragged, id);
+  };
+
+  const draggedHasParent = draggingId
+    ? Boolean(sessions[draggingId]?.session.parent_session_id)
+    : false;
 
   const toggleFold = (id: string) =>
     setCollapsed((cur) => {
@@ -157,8 +322,26 @@ export default function LeftSessionSidebar() {
     return (
       <div key={s.id}>
         <div
+          // draggable lives on the row, not the button inside it, so a
+          // plain click still navigates and the fold button still folds.
+          draggable
+          data-testid="sidebar-row"
+          data-session-id={s.id}
+          data-drop-target={dropTarget === s.id ? s.id : undefined}
+          data-drop-forbidden={draggingId !== null && forbidden.has(s.id) ? "true" : undefined}
+          onDragStart={(e) => onRowDragStart(e, s.id)}
+          onDragEnd={onRowDragEnd}
+          onDragOver={(e) => onRowDragOver(e, s.id)}
+          onDragLeave={() => setDropTarget((cur) => (cur === s.id ? null : cur))}
+          onDrop={(e) => onRowDrop(e, s.id)}
           className={`group flex items-center gap-1 rounded px-1 py-1 hover:bg-gray-800 ${
             isCurrent ? "bg-gray-800/80" : ""
+          } ${
+            dropTarget === s.id
+              ? "ring-1 ring-indigo-400 bg-indigo-950/50"
+              : draggingId !== null && forbidden.has(s.id)
+                ? "opacity-40"
+                : ""
           }`}
           style={{ paddingLeft: `${node.depth * 12 + 4}px` }}
         >
@@ -272,6 +455,45 @@ export default function LeftSessionSidebar() {
           </button>
         </div>
 
+        {draggingId !== null && (
+          <div
+            data-testid="drag-hint"
+            className="shrink-0 border-b border-gray-800 px-3 py-1.5 text-[11px] text-indigo-300"
+          >
+            {dropTarget === "detach"
+              ? `松手把「${titleOf(draggingId)}」脱离为顶层会话`
+              : dropTarget
+                ? `松手设为「${titleOf(dropTarget)}」的子会话`
+                : `拖动「${titleOf(draggingId)}」到目标会话上`}
+          </div>
+        )}
+        {draggedHasParent && (
+          <div
+            data-testid="detach-drop-zone"
+            data-drop-target={dropTarget === "detach" ? "detach" : undefined}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              if (dropTarget !== "detach") setDropTarget("detach");
+            }}
+            onDragLeave={() => setDropTarget((cur) => (cur === "detach" ? null : cur))}
+            onDrop={(e) => {
+              e.preventDefault();
+              const dragged = draggingId ?? e.dataTransfer.getData("text/plain");
+              draggingRef.current = null;
+              setDraggingId(null);
+              setDropTarget(null);
+              if (dragged) applyReparent(dragged, null);
+            }}
+            className={`mx-2 mt-1.5 shrink-0 rounded border border-dashed px-2 py-2 text-center text-[11px] ${
+              dropTarget === "detach"
+                ? "border-indigo-400 bg-indigo-950/50 text-indigo-200"
+                : "border-gray-700 text-gray-500"
+            }`}
+          >
+            拖到此处脱离为顶层会话
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
           {roots.length === 0 ? (
             <p className="px-2 py-2 text-xs text-gray-600">No sessions.</p>

@@ -253,6 +253,13 @@ export const api = {
       request<Session>(`/sessions/${id}/failed-joins/ack`, { method: "POST" }),
     unlinkParent: (id: string) =>
       request<Session>(`/sessions/${id}/parent`, { method: "DELETE" }),
+    // Re-parent: null detaches the session to the top level. Returns the
+    // updated session (only parent_session_id / updated_at change).
+    setParent: (id: string, parentSessionId: string | null) =>
+      request<Session>(`/sessions/${id}/parent`, {
+        method: "PUT",
+        body: JSON.stringify({ parent_session_id: parentSessionId }),
+      }),
     get: (id: string) => request<Session>(`/sessions/${id}`),
     list: () => request<Session[]>("/sessions"),
     systemPrompt: (id: string) =>
