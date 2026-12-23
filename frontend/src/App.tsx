@@ -6,6 +6,7 @@ import { usePluginHostStore } from "./store/pluginHost";
 import { BACKEND_ORIGIN } from "./api/backend";
 import { useOpenSettings } from "./components/settingsContext";
 import ActiveSessionsMenu from "./components/ActiveSessionsMenu";
+import LeftSessionSidebar from "./components/LeftSessionSidebar";
 import ToastCenter from "./components/ToastCenter";
 
 const NAV = [
@@ -19,6 +20,7 @@ export default function App() {
   const authEnabled = useAuthStore((s) => s.authEnabled);
   const logout = useAuthStore((s) => s.logout);
   const setActiveSession = useStore((s) => s.setActiveSession);
+  const hydrateSessions = useStore((s) => s.hydrateSessions);
   const sessionCount = Object.keys(sessions).length;
   // Running plugin services, as last seen by the plugin stream (live while a
   // page that uses it is open).
@@ -34,6 +36,18 @@ export default function App() {
   useEffect(() => {
     setActiveSession(currentSessionId ?? null);
   }, [currentSessionId, setActiveSession]);
+
+  // Keep the store's session list fresh for this shell, so the left sidebar
+  // works on any page (including a reload straight onto "/" or a console).
+  // hydrateSessions is idempotent — it keeps the existing entry objects when
+  // nothing changed — so overlapping with the pages' own polls is harmless.
+  useEffect(() => {
+    hydrateSessions().catch(() => {});
+    const timer = setInterval(() => {
+      hydrateSessions().catch(() => {});
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [hydrateSessions]);
 
   return (
     <div className="h-screen overflow-hidden bg-gray-950 text-gray-100 flex flex-col">
@@ -93,6 +107,8 @@ export default function App() {
       <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
         <Outlet />
       </main>
+      {/* Overlay session switcher; collapsed by default, so it takes no width. */}
+      <LeftSessionSidebar />
       <ToastCenter />
     </div>
   );
