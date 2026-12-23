@@ -259,6 +259,7 @@ interface Store {
   closeSession: (sessionId: string) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   unlinkParent: (sessionId: string) => Promise<void>;
+  reparentSession: (sessionId: string, parentSessionId: string | null) => Promise<Session>;
   setDispatchMode: (sessionId: string, enabled: boolean) => Promise<void>;
   ackFailedJoins: (sessionId: string) => Promise<void>;
   updateWorkingDir: (
@@ -804,6 +805,24 @@ export const useStore = create<Store>((set, get) => {
           },
         };
       });
+    },
+
+    // Re-parent (null detaches). The returned session is written back at
+    // once, keeping events / socket / tasks, so the tree updates without
+    // waiting for the next hydrate poll.
+    reparentSession: async (sessionId, parentSessionId) => {
+      const updated = await api.sessions.setParent(sessionId, parentSessionId);
+      set((s) => {
+        const entry = s.sessions[sessionId];
+        if (!entry) return s;
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: { ...entry, session: updated },
+          },
+        };
+      });
+      return updated;
     },
 
     retryMessage: async (sessionId, messageId, content) => {

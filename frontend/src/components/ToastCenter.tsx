@@ -54,7 +54,18 @@ function ToastCard({ toast }: { toast: AppToast }) {
   };
 
   const isConfirm = toast.status === "WAITING_CONFIRM";
-  const canRequestBrowserNotifications = notificationPermission === "default";
+  const isError = toast.status === "ERROR";
+  // Only attention toasts offer to enable system notifications.
+  const isAttention = toast.status === "WAITING_USER" || toast.status === "WAITING_CONFIRM";
+  const canRequestBrowserNotifications =
+    isAttention && notificationPermission === "default";
+
+  const runAction = (e: MouseEvent) => {
+    e.stopPropagation();
+    const action = toast.action;
+    dismissToast(toast.id);
+    action?.onClick();
+  };
 
   return (
     <div
@@ -68,13 +79,25 @@ function ToastCard({ toast }: { toast: AppToast }) {
         }
       }}
       className={`w-96 max-w-[calc(100vw-2rem)] cursor-pointer rounded-lg border bg-gray-900/95 px-4 py-3 text-left shadow-2xl backdrop-blur transition-colors hover:bg-gray-800 ${
-        isConfirm ? "border-orange-700/70" : "border-blue-700/70"
+        isConfirm
+          ? "border-orange-700/70"
+          : isError
+            ? "border-red-700/70"
+            : isAttention
+              ? "border-blue-700/70"
+              : "border-gray-700"
       }`}
     >
       <div className="flex items-start gap-3">
         <div
           className={`mt-1 h-2 w-2 shrink-0 rounded-full ${
-            isConfirm ? "bg-orange-400" : "bg-blue-400"
+            isConfirm
+              ? "bg-orange-400"
+              : isError
+                ? "bg-red-400"
+                : isAttention
+                  ? "bg-blue-400"
+                  : "bg-gray-500"
           }`}
         />
         <div className="min-w-0 flex-1">
@@ -93,8 +116,18 @@ function ToastCard({ toast }: { toast: AppToast }) {
         </button>
       </div>
 
-      {(canRequestBrowserNotifications || toast.confirm) && (
+      {(canRequestBrowserNotifications || toast.confirm || toast.action) && (
         <div className="mt-3 flex justify-end gap-2">
+          {toast.action && (
+            <button
+              type="button"
+              data-testid="toast-action"
+              onClick={runAction}
+              className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white transition-colors hover:bg-indigo-500"
+            >
+              {toast.action.label}
+            </button>
+          )}
           {canRequestBrowserNotifications && (
             <button
               type="button"
