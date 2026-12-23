@@ -63,6 +63,19 @@ AUGENTIA_PLUGIN_PATH=./plugins
 
 会话配置没用，留空即可。
 
+## 一键注册编排者
+
+`register_orchestrator.py` 把本目录的 `orchestrator_prompt.md` 注册成一个名为 `Orchestrator` 的 Agent 模板：没有就新建，有就原地更新（id 不变，不会重复创建）。工具是提示词用到的 17 个（9 个内置 + 8 个 `steward__*`），配置里启用本插件、压缩阈值 600000、两条安全规则，`subagent` 和 `steward__*` 写操作免审批。
+
+```
+python backend/plugins/steward/register_orchestrator.py                 # 新建或更新 Orchestrator
+python backend/plugins/steward/register_orchestrator.py --model gpt-x   # 指定模型
+python backend/plugins/steward/register_orchestrator.py --name "我的编排者"
+python backend/plugins/steward/register_orchestrator.py --id my-orch    # 固定 id
+```
+
+读的是 `backend/.env` 里的 `DB_TYPE` / `SQLITE_PATH` / `MYSQL_*`，和后端一致。改了 `orchestrator_prompt.md` 之后重跑一次即可，新的提示词会作为新版本挂进版本链。
+
 ## 在 Agent 上用
 
 1. 新建一个 Agent（或改现有的），工具里勾上这 9 个 `steward__*`，外加你希望它自己用的 `read` / `write` / `bash`（用来读工作目录里的 todo、跑验收脚本）。
