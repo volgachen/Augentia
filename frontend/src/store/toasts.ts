@@ -18,6 +18,9 @@ export async function requestBrowserNotificationPermission(): Promise<BrowserNot
 }
 
 function showBrowserNotification(toast: AppToast): void {
+  // Only a session asking for attention is worth a system notification;
+  // a result or an error stays in the page.
+  if (toast.status !== "WAITING_USER" && toast.status !== "WAITING_CONFIRM") return;
   if (getBrowserNotificationPermission() !== "granted") return;
 
   const notification = new Notification(toast.title, {
@@ -37,14 +40,22 @@ export interface AppToast {
   sessionId: string;
   title: string;
   message: string;
-  status: Extract<SessionStatus, "WAITING_USER" | "WAITING_CONFIRM">;
+  status: Extract<SessionStatus, "WAITING_USER" | "WAITING_CONFIRM"> | ToastKind;
   createdAt: number;
   confirm?: {
     callId: string;
     toolName: string;
     args: unknown;
   };
+  // Optional one-click follow-up, e.g. "撤销" after a re-parent. The
+  // callback runs and the toast is dismissed; toasts without one are
+  // unaffected.
+  action?: { label: string; onClick: () => void };
 }
+
+// Non-attention toasts (a result or a failure), alongside the two
+// session states that ask for the user's attention.
+export type ToastKind = "INFO" | "ERROR";
 
 interface ToastStore {
   toasts: AppToast[];
