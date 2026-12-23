@@ -5,7 +5,7 @@ import { CompressedLoaderContext } from "../components/console/compressedLoader"
 import { MessageFocusContext, type MessageFocus } from "../components/console/messageFocus";
 import { api } from "../api/client";
 import { agentAcceptsImages } from "../api/types";
-import type { AgentTemplate } from "../api/types";
+import type { AgentTemplate, SummaryBreakdownItem } from "../api/types";
 import TaskListPanel from "../components/TaskListPanel";
 import SubAgentListPanel from "../components/SubAgentListPanel";
 import SessionConfigPanel from "../components/SessionConfigPanel";
@@ -935,6 +935,26 @@ export default function LiveConsole() {
                         : "—"}
                     </span>
                   </div>
+                  {/* Per-merge-rule progress, subordinate to the count above.
+                      Hidden when the session configures no rule or the request
+                      failed, so there is no stray empty row. */}
+                  {contextTokens?.summary_breakdown?.map((item, i) => (
+                    <div
+                      key={`${breakdownLabel(item)}-${i}`}
+                      data-testid="summary-breakdown-row"
+                      className="mb-1 flex items-baseline justify-between gap-2 pl-3 text-[10px]"
+                    >
+                      <span
+                        className="min-w-0 truncate text-gray-500"
+                        title={breakdownLabel(item)}
+                      >
+                        {breakdownLabel(item)}
+                      </span>
+                      <span className="shrink-0 font-mono tabular-nums text-gray-400">
+                        ≈ {item.tokens.toLocaleString()} / {item.token_threshold.toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
                   <button
                     type="button"
                     onClick={handleCompress}
@@ -1119,4 +1139,14 @@ function compressSkipText(reason: string | undefined): string {
     return "最后一条摘要之后没有已完成的轮次";
   }
   return reason;
+}
+
+// Left-hand label of one summary-merge rule in the Overview breakdown:
+// "Summaries (3)" in the single-number mode, otherwise "<kind> → <into> (n)",
+// shortened to "<kind> (n)" when a rule merges a kind into itself.
+function breakdownLabel(item: SummaryBreakdownItem): string {
+  if (item.kind === null) return `Summaries (${item.count})`;
+  const kindLabel = Array.isArray(item.kind) ? item.kind.join(" + ") : item.kind;
+  const showInto = item.into !== null && item.into !== kindLabel;
+  return `${kindLabel}${showInto ? ` → ${item.into}` : ""} (${item.count})`;
 }

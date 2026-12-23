@@ -19,8 +19,10 @@ import type { SessionContextTokens } from "../api/types";
  * row never shows a stale count, without having to clear state in the effect.
  *
  * `null` means "no value to show": still loading, or the request failed
- * (including 409, a history that cannot be projected right now). Callers
- * render a placeholder; nothing is surfaced as an error.
+ * (including 409, a history that cannot be projected right now). A failure
+ * records `null` for the key it answers, so a refetch that fails no longer
+ * leaves an earlier value on screen. Callers render a placeholder; nothing is
+ * surfaced as an error.
  */
 export function useContextTokens(
   sessionId: string | undefined,
@@ -29,7 +31,9 @@ export function useContextTokens(
 ): SessionContextTokens | null {
   // The key a fetch is tied to; `null` when there is nothing to fetch.
   const requestKey = sessionId && enabled ? `${sessionId}\u0000${refreshKey}` : null;
-  const [state, setState] = useState<{ key: string; value: SessionContextTokens } | null>(null);
+  const [state, setState] = useState<{ key: string; value: SessionContextTokens | null } | null>(
+    null,
+  );
 
   useEffect(() => {
     if (!requestKey || !sessionId) return;
@@ -41,8 +45,9 @@ export function useContextTokens(
       })
       .catch(() => {
         // Silent: 409 (history not projectable) and transport errors both
-        // leave the placeholder in place. A failed fetch writes nothing, so
-        // the previous key's value stays hidden rather than stale.
+        // show the placeholder. Writing null for this key means a refetch
+        // that fails hides the previous value instead of keeping it.
+        if (!cancelled) setState({ key: requestKey, value: null });
       });
     return () => {
       cancelled = true;
