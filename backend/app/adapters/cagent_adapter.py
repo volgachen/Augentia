@@ -471,6 +471,8 @@ class CAgentAdapter(BaseAgentAdapter):
             max_steps=self._config.get("max_steps"),
             compression_token_threshold=self._config.get("compression_token_threshold"),
             compression_turn_threshold=self._config.get("compression_turn_threshold"),
+            summary_token_threshold=self._config.get("summary_token_threshold"),
+            summary_tiers=self._config.get("summary_tiers"),
             turn_compression_tool_call_threshold=self._config.get(
                 "turn_compression_tool_call_threshold"),
             turn_compression_instruction=self._config.get("turn_compression_instruction"),
@@ -850,7 +852,9 @@ class CAgentAdapter(BaseAgentAdapter):
     async def compress(self, *, since: datetime | None = None,
                        instruction: str | None = None,
                        until: datetime | None = None,
-                       span: tuple[str, str] | None = None) -> dict:
+                       span: tuple[str, str] | None = None,
+                       after_last_summary: bool | str = False,
+                       summary_kind: str | None = None) -> dict:
         """Manually compress this session's history in place (CAgent compress_session).
 
         Same summarizer and image handling as threshold-triggered compression.
@@ -861,11 +865,17 @@ class CAgentAdapter(BaseAgentAdapter):
         turns. A range summary takes the place of what it covers. instruction
         replaces the summarizer instruction. A branch never compresses the
         history it borrows (SessionAgent).
+        after_last_summary compresses the completed turns after the last live
+        range_summary into one new range_summary, leaving earlier summaries
+        in place (the same selection the threshold uses; see SessionAgent).
         The caller (SessionRunner) guarantees no turn is running.
         Returns {"status": "compressed"|"skipped"|"failed", "kind", "reason", tokens...}.
         """
         if self._agent_cls is None or self._store is None or self._compression_model is None:
             return {"status": "failed", "reason": "engine is not started"}
+        if after_last_summary:
+            return await self._compress_after_last_summary(
+                instruction, after_last_summary=after_last_summary, summary_kind=summary_kind)
         options = {k: v for k, v in (("since", since), ("until", until), ("span", span),
                                      ("instruction", instruction)) if v is not None}
         try:
@@ -875,6 +885,74 @@ class CAgentAdapter(BaseAgentAdapter):
             )
         except ValueError as exc:
             return {"status": "skipped", "reason": str(exc)}
+        result = self._compress_result(ctx)
+        if result.get("status") == "compressed":
+            await self._merge_summaries(instruction)
+        return result
+
+    async def merge_summaries(self) -> None:
+        """Public entry for the runner: fold accumulated range summaries."""
+        await self._merge_summaries(None)
+
+    async def _merge_summaries(self, instruction: str | None = None) -> None:
+        """Fold accumulated range summaries (SessionAgent.merge_summaries) on
+        the session's current history. Best effort: a failure is logged."""
+        from cagent import Context
+
+        try:
+            ctx = Context(self.session_id, system_prompt=self._system_prompt or "",
+                          token_count_is_estimate=True, tool_image_limit=self._tool_image_limit)
+            ctx.add_messages(await self._store.list_messages(self.session_id))
+            ctx.stop("completed")
+            await self._agent_cls.merge_summaries(self._store, ctx, self._compression_model,
+                                                  instruction=instruction)
+        except Exception:
+            logger.exception("summary merge failed session=%s", self.session_id)
+
+    async def _compress_after_last_summary(self, instruction: str | None,
+                                           after_last_summary=True, summary_kind: str | None = None) -> dict:
+        """The incremental range: what follows the last range_summary (of any
+        kind, or of kind `after_last_summary` when that is a string) becomes
+        one new range_summary; earlier summaries stay.
+
+        Mirrors CAgent's compress_session around SessionAgent's selection
+        (status check, RUNNING while it runs, the prior status back when
+        nothing was compressed), but ends in compress_range directly. The new
+        summary is labelled summary_kind: the explicit one, else the kind
+        the selection started after.
+        """
+        from cagent import Context
+        from cagent.storage import maybe_await
+
+        agent_cls, store = self._agent_cls, self._store
+        kind = after_last_summary if isinstance(after_last_summary, str) else None
+        session = await maybe_await(store.get_session(self.session_id))
+        if session["deleted_at"] is not None or session["status"] not in ("IDLE", "FAILED"):
+            return {"status": "skipped", "reason": "External compression requires an idle session"}
+        ctx = Context(self.session_id, system_prompt=self._system_prompt or "",
+                      token_count_is_estimate=True, tool_image_limit=self._tool_image_limit)
+        ctx.restore_status = session["status"] if session["status"] != "IDLE" else None
+        ctx.add_messages(await maybe_await(store.list_messages(self.session_id)))
+        selected = agent_cls.select_after_last_summary(ctx, kind)
+        if selected is None:
+            return {"status": "skipped",
+                    "reason": ctx.compression_skip_reason or "no completed turns after the last summary"}
+        ctx.stop("completed")
+        await maybe_await(store.set_status(self.session_id, "RUNNING"))
+        store.pending_summary_kind = summary_kind or kind
+        try:
+            await agent_cls.compress_range(store, ctx, self._compression_model, *selected,
+                                           instruction=instruction or agent_cls.COMPRESSION_INSTRUCTION)
+        finally:
+            store.pending_summary_kind = None
+            await agent_cls.post_run_turn(store, ctx)
+        result = self._compress_result(ctx)
+        if result.get("status") == "compressed":
+            await self._merge_summaries(instruction)
+        return result
+
+    def _compress_result(self, ctx) -> dict:
+        """The API result for a finished compress_session / compress_range ctx."""
         if ctx.compression_applied:
             kind = getattr(ctx, "compression_kind", None) or "session"
             role, name = (("user", "range_summary") if kind == "range"
@@ -923,8 +1001,9 @@ class CAgentAdapter(BaseAgentAdapter):
         has not been saved yet gets a synthesized result instead of failing
         projection (a running turn or WAITING_CONFIRM must not 500 here).
 
-        Returns {"context_tokens": int, "is_estimate": bool}; the caller
-        adds compression_token_threshold. Raises ValueError when the history
+        Returns {"context_tokens": int, "is_estimate": bool,
+        "summary_breakdown": [...]}; the caller adds
+        compression_token_threshold. Raises ValueError when the history
         cannot be projected at all (e.g. a missing compression boundary).
         """
         from cagent import BaseAgent, Context
@@ -941,13 +1020,25 @@ class CAgentAdapter(BaseAgentAdapter):
         messages = ctx.model_messages()
         tools = agent_cls.tool_definitions(ctx)
         tokens = await BaseAgent.count_context_tokens(messages, tools, None)
-        return {"context_tokens": tokens, "is_estimate": True}
+        return {"context_tokens": tokens, "is_estimate": True,
+                "summary_breakdown": agent_cls.summary_breakdown(ctx)}
 
     @property
     def compression_token_threshold(self) -> int | None:
         """The session's effective threshold (config.json over the agent's)."""
         value = self._config.get("compression_token_threshold")
         return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    async def turns_after_last_summary(self) -> int:
+        """Completed turns after the last range_summary, as the threshold counts."""
+        from cagent import Context
+
+        if self._store is None or self._agent_cls is None:
+            raise ValueError("engine is not started")
+        records = await self._store.list_messages(self.session_id)
+        ctx = Context(self.session_id, messages=records, system_prompt=self._system_prompt or "",
+                      tool_image_limit=self._tool_image_limit)
+        return self._agent_cls.turns_after_last_summary(ctx)
 
     # ---- turn execution ----
 

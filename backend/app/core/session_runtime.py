@@ -7,7 +7,7 @@ from app.core.runner import SessionRunner
 from app.core.session_config import ensure_session_config
 from app.core.session_prompt import effective_system_prompt
 from app.db.interface import IAgentDatabase
-from app.models.domain import AgentTemplate, AgentType, Session, SessionStatus
+from app.models.domain import AgentTemplate, AgentType, JoinOutcome, Session, SessionStatus
 
 if TYPE_CHECKING:
     from app.adapters.base import BaseAgentAdapter
@@ -42,6 +42,7 @@ async def ensure_system_prompt_snapshot(
 # the session's config has to list it too.
 RUNTIME_CONFIG_KEYS = (
     "max_steps", "compression_token_threshold", "compression_turn_threshold",
+    "summary_token_threshold", "summary_tiers",
     "turn_compression_tool_call_threshold", "turn_compression_instruction",
     "turn_compression_marker",
     "compression_instruction", "compression_model", "compression_send_tools",
@@ -189,6 +190,53 @@ async def join_branch(branch_id: str, db: IAgentDatabase, registry: AdapterRegis
             runner.broadcast(StreamEvent(type=StreamEventType.STATUS, data=SESSION_CHANGED))
     if row is not None:
         await reclaim_branch(branch_id, registry)
+        if runner is not None and branch.join_into_session_id:
+            # Only a result that actually joined counts as a turn; a failed or
+            # dropped branch is written soft-deleted and adds nothing.
+            try:
+                joined = await db.get_session(branch_id, include_deleted=True)
+            except KeyError:
+                joined = None
+            if joined is not None and joined.join_outcome == JoinOutcome.OK.value:
+                await maybe_compress_after_join(runner, db, branch.join_into_session_id)
+
+
+async def maybe_compress_after_join(runner: SessionRunner, db: IAgentDatabase, session_id: str) -> None:
+    """Threshold compression for a dispatching host after a result joined.
+
+    The host runs no turns of its own, so the end-of-turn check never fires
+    for it. Each joined result is a completed turn; once the ones after the
+    last range_summary reach the token or turn threshold, they are compressed
+    the same way: one new range_summary, earlier summaries left in place.
+    Nothing here may disturb the join: a failure is logged, nothing else.
+    """
+    try:
+        session = await db.get_session(session_id)
+        agent = await db.get_agent(session.agent_id)
+        merged = globals().get("merged_runtime_config")
+        if merged is not None:
+            config = merged(ensure_session_config(session_id, agent.config), agent)
+        else:
+            config = _with_agent_keys(ensure_session_config(session_id, agent.config), agent, (
+                "compression_token_threshold", "compression_turn_threshold"))
+        token_threshold = config.get("compression_token_threshold")
+        turn_threshold = config.get("compression_turn_threshold")
+        due = False
+        if token_threshold is not None:
+            estimate = await runner.estimate_context_tokens()
+            due = estimate["context_tokens"] >= token_threshold
+        if not due and turn_threshold is not None:
+            turns = await runner.turns_after_last_summary()
+            due = turns >= turn_threshold
+        if due:
+            result = await runner.compress(after_last_summary=True)
+            logger.info("compression after join session=%s result=%s", session_id, result.get("status"))
+        # Whether or not that ran, the joined result may have made the
+        # accumulated summaries due to merge (runner.compress merges after a
+        # compression; this covers the case where it did not compress).
+        await runner.merge_summaries()
+    except Exception:
+        logger.exception("compression after join failed session=%s", session_id)
 
 
 async def reclaim_branch(branch_id: str, registry: AdapterRegistry) -> bool:

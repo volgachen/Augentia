@@ -23,8 +23,9 @@ interface Spec {
   label: string;
   hint?: string;
   // "int" / "int|null": number or empty (null); "text" / "text|null": string;
-  // "json": object rendered as pretty JSON.
-  kind: "int" | "int|null" | "text" | "text|null" | "json";
+  // "json": object rendered as pretty JSON; "json[]": array rendered as pretty
+  // JSON (empty deletes the key, i.e. follow the agent).
+  kind: "int" | "int|null" | "text" | "text|null" | "json" | "json[]";
   // Only for kind "int": empty deletes the key (the session follows the agent)
   // and "0" is saved as null, the backend's "no limit" (0 itself is rejected).
   zeroIsNull?: boolean;
@@ -89,6 +90,21 @@ const SPECS: Spec[] = [
     label: "Summarizer API format",
     hint: "摘要模型用的接口格式。留空＝跟会话的接口格式一致。",
     kind: "text|null",
+    group: "History compression",
+  },
+  {
+    key: "summary_token_threshold",
+    label: "Summary merge: token threshold",
+    hint: "连续的多条增量摘要（至少 2 条）加起来的 token 数达到这个值时，自动把它们合并成一条。留空＝不设置（跟随 agent，未设则不启用）。",
+    kind: "int|null",
+    group: "History compression",
+  },
+  {
+    key: "summary_tiers",
+    label: "Summary merge: tiers",
+    hint: '多级合并规则，JSON 数组，按顺序检查：[{"kind":"hourly","into":"daily","token_threshold":40000}]。kind＝被合并的摘要类型，可写单个字符串（如 "default"、"L1"），也可写数组（如 ["L1","L2"]，表示把它们合起来算阈值）；未指定类型的摘要默认标为 "default"。into＝合并后新摘要的类型（省略等于 kind，数组时取最后一个）。token_threshold＝加起来达到多少就合并。留空＝不设置（跟随 agent）。',
+    kind: "json[]",
+    rows: 4,
     group: "History compression",
   },
   {
@@ -197,8 +213,47 @@ function toText(spec: Spec, value: unknown): string {
     // writes it, so it does not look like "follow the agent" (key absent).
     return value === null && spec.zeroIsNull ? "0" : "";
   }
-  if (spec.kind === "json") return JSON.stringify(value, null, 2);
+  if (spec.kind === "json" || spec.kind === "json[]") return JSON.stringify(value, null, 2);
   return String(value);
+}
+
+// Shape of one entry in summary_tiers, mirroring the backend's
+// _check_summary_tiers: kind (a non-empty string, or a non-empty array of
+// them, combined for the threshold) and token_threshold required, into and
+// instruction optional, no other keys. An omitted into defaults to kind,
+// or to the last element when kind is an array.
+const TIER_KEYS = new Set(["kind", "into", "token_threshold", "instruction"]);
+
+// null when `kind` is acceptable, else the problem with it.
+function explainKind(kind: unknown): string | null {
+  const blank = (v: unknown) => typeof v !== "string" || !v.trim();
+  if (typeof kind === "string") return blank(kind) ? "kind 需为非空字符串" : null;
+  if (!Array.isArray(kind)) return kind === undefined ? "缺少 kind" : "kind 需为字符串或字符串数组";
+  if (kind.length === 0) return "kind 数组不能为空";
+  const bad = kind.findIndex(blank);
+  return bad === -1 ? null : `kind 数组第 ${bad + 1} 项需为非空字符串`;
+}
+
+function explainTier(entry: unknown, index: number): string | null {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    return `第 ${index + 1} 项不是对象`;
+  }
+  const tier = entry as Record<string, unknown>;
+  const unknown = Object.keys(tier).filter((k) => !TIER_KEYS.has(k));
+  if (unknown.length) return `第 ${index + 1} 项有未知字段：${unknown.join("、")}`;
+  const kindProblem = explainKind(tier.kind);
+  if (kindProblem) return `第 ${index + 1} 项的${kindProblem}`;
+  if (tier.into !== undefined && (typeof tier.into !== "string" || !tier.into.trim())) {
+    return `第 ${index + 1} 项的 into 需为非空字符串`;
+  }
+  const threshold = tier.token_threshold;
+  if (typeof threshold !== "number" || !Number.isInteger(threshold) || threshold <= 0) {
+    return `第 ${index + 1} 项的 token_threshold 需为正整数`;
+  }
+  if (tier.instruction !== undefined && typeof tier.instruction !== "string") {
+    return `第 ${index + 1} 项的 instruction 需为字符串`;
+  }
+  return null;
 }
 
 function fromText(spec: Spec, text: string): { value?: unknown; error?: string } {
@@ -207,7 +262,9 @@ function fromText(spec: Spec, text: string): { value?: unknown; error?: string }
     // Empty means "this session does not set it". Text/json fields and a
     // zeroIsNull field drop the key; the other numeric fields write null,
     // which for them the backend reads the same way (not set).
-    if (spec.kind === "text" || spec.kind === "json") return { value: undefined };
+    if (spec.kind === "text" || spec.kind === "json" || spec.kind === "json[]") {
+      return { value: undefined };
+    }
     if (spec.zeroIsNull) return { value: undefined };
     return { value: null };
   }
@@ -218,16 +275,25 @@ function fromText(spec: Spec, text: string): { value?: unknown; error?: string }
     if (n === 0 && spec.zeroIsNull) return { value: null };
     return { value: n };
   }
-  if (spec.kind === "json") {
+  if (spec.kind === "json" || spec.kind === "json[]") {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(trimmed) as unknown;
+      parsed = JSON.parse(trimmed) as unknown;
+    } catch (e) {
+      return { error: `${spec.label} JSON 格式错误：${(e as Error).message}` };
+    }
+    if (spec.kind === "json") {
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
         return { error: `${spec.label} 需要 JSON 对象` };
       }
       return { value: parsed };
-    } catch (e) {
-      return { error: `${spec.label} JSON 格式错误：${(e as Error).message}` };
     }
+    if (!Array.isArray(parsed)) return { error: `${spec.label} 需要 JSON 数组` };
+    for (let i = 0; i < parsed.length; i += 1) {
+      const problem = explainTier(parsed[i], i);
+      if (problem) return { error: `${spec.label}：${problem}` };
+    }
+    return { value: parsed };
   }
   return { value: text };
 }
@@ -373,7 +439,7 @@ export default function SessionConfigPanel({ session }: { session: Session }) {
                 {SPECS.filter((s) => s.group === group).map((spec) => (
                   <div key={spec.key} className="flex flex-col gap-1">
                     <span className="text-[11px] text-gray-300">{spec.label}</span>
-                    {spec.kind === "json" ? (
+                    {spec.kind === "json" || spec.kind === "json[]" ? (
                       <textarea
                         value={draft[spec.key] ?? ""}
                         rows={spec.rows}

@@ -5,7 +5,7 @@ import { CompressedLoaderContext } from "../components/console/compressedLoader"
 import { MessageFocusContext, type MessageFocus } from "../components/console/messageFocus";
 import { api } from "../api/client";
 import { agentAcceptsImages } from "../api/types";
-import type { AgentTemplate } from "../api/types";
+import type { AgentTemplate, SummaryBreakdownItem } from "../api/types";
 import TaskListPanel from "../components/TaskListPanel";
 import SubAgentListPanel from "../components/SubAgentListPanel";
 import SessionConfigPanel from "../components/SessionConfigPanel";
@@ -70,10 +70,10 @@ export default function LiveConsole() {
   const [compressNote, setCompressNote] = useState<
     { scope: string; ok: boolean; text: string } | null
   >(null);
-  // Optional manual-compression options: only the last N hours (range
-  // compression, earlier history kept) and a replacement instruction.
-  const [compressHours, setCompressHours] = useState("");
-  const [compressInstruction, setCompressInstruction] = useState("");
+  // Manual compression: keep the summaries already in the history and
+  // compress only what follows the last one (the default), instead of
+  // folding the whole history into one summary.
+  const [keepSummaries, setKeepSummaries] = useState(true);
   // Multi-select: pick transcript entries (checkbox; Shift extends a range)
   // to delete together or to compress as one span. Keys are item keys, so
   // a streamed-in event doesn't shift the selection. Scoped to the session.
@@ -467,11 +467,9 @@ export default function LiveConsole() {
     const first = itemRowIds(consoleItems[selectedIndexes[0]])[0];
     const lastIds = itemRowIds(consoleItems[selectedIndexes[selectedIndexes.length - 1]]);
     const last = lastIds[lastIds.length - 1];
-    const instruction = compressInstruction.trim() || undefined;
     const ask =
       `把选中的 ${selectedIndexes.length} 条消息压缩成一条摘要？\n` +
-      "只能压缩完整的轮次：从某轮的用户输入开始，到某轮的最后一条回复结束。" +
-      (instruction ? "\n会使用侧栏里填的压缩指令。" : "");
+      "只能压缩完整的轮次：从某轮的用户输入开始，到某轮的最后一条回复结束。";
     if (!window.confirm(ask)) return;
     setSelectBusy(true);
     setCompressing(true);
@@ -479,7 +477,6 @@ export default function LiveConsole() {
       const r = await compressSession(sessionId, {
         from_message_id: first,
         through_message_id: last,
-        instruction,
       });
       const est = r.token_count_is_estimate ? "≈" : "";
       if (r.status === "compressed") clearSelection();
@@ -503,18 +500,12 @@ export default function LiveConsole() {
 
   const handleCompress = async () => {
     if (!sessionId || generating || compressing) return;
-    const hours = compressHours.trim() ? Number(compressHours) : undefined;
-    if (hours !== undefined && !(Number.isFinite(hours) && hours > 0)) {
-      setCompressNote({ scope: sessionId, ok: false, text: "小时数需为正数" });
-      return;
-    }
-    const instruction = compressInstruction.trim() || undefined;
     setCompressing(true);
     setCompressNote(null);
     try {
       const r = await compressSession(
         sessionId,
-        hours !== undefined || instruction ? { hours, instruction } : undefined,
+        keepSummaries ? { after_last_summary: true } : undefined,
       );
       const est = r.token_count_is_estimate ? "≈" : "";
       setCompressNote({
@@ -524,7 +515,7 @@ export default function LiveConsole() {
           r.status === "compressed"
             ? `${r.kind === "range" ? "已压缩区间" : "已压缩"}：上下文 ${est}${r.num_tokens_before ?? "?"} → ${est}${r.num_tokens_after ?? "?"} tokens`
             : r.status === "skipped"
-              ? `无需压缩：${r.reason ?? ""}`
+              ? `无需压缩：${compressSkipText(r.reason)}`
               : `压缩失败：${r.reason ?? ""}`,
       });
     } catch (e) {
@@ -944,42 +935,48 @@ export default function LiveConsole() {
                         : "—"}
                     </span>
                   </div>
+                  {/* Per-merge-rule progress, subordinate to the count above.
+                      Hidden when the session configures no rule or the request
+                      failed, so there is no stray empty row. */}
+                  {contextTokens?.summary_breakdown?.map((item, i) => (
+                    <div
+                      key={`${breakdownLabel(item)}-${i}`}
+                      data-testid="summary-breakdown-row"
+                      className="mb-1 flex items-baseline justify-between gap-2 pl-3 text-[10px]"
+                    >
+                      <span
+                        className="min-w-0 truncate text-gray-500"
+                        title={breakdownLabel(item)}
+                      >
+                        {breakdownLabel(item)}
+                      </span>
+                      <span className="shrink-0 font-mono tabular-nums text-gray-400">
+                        ≈ {item.tokens.toLocaleString()} / {item.token_threshold.toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
                   <button
                     type="button"
                     onClick={handleCompress}
                     disabled={generating || compressing || events.length === 0}
-                    title="Summarize history through the last completed turn, in place (or only the last N hours, keeping earlier history). Original messages stay visible but the model sees only the summary."
+                    title="Summarize history through the last completed turn, in place. Original messages stay visible but the model sees only the summary. With “保留已有摘要” on, earlier summaries are kept and only what follows the last one is compressed."
                     className="w-full rounded bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
                   >
                     {compressing ? "Compressing…" : "Compress"}
                   </button>
-                  <div className="mt-2 flex flex-col gap-1.5">
-                    <label className="flex items-center gap-1.5 text-[11px] text-gray-400">
-                      只压缩最近
-                      <input
-                        type="number"
-                        min={0}
-                        step="any"
-                        value={compressHours}
-                        onChange={(e) => setCompressHours(e.target.value)}
-                        placeholder="全部"
-                        disabled={compressing}
-                        className="w-16 rounded border border-gray-700 bg-gray-900 px-1.5 py-0.5 text-[11px] text-gray-200 placeholder:text-gray-600"
-                      />
-                      小时
-                    </label>
-                    <textarea
-                      value={compressInstruction}
-                      onChange={(e) => setCompressInstruction(e.target.value)}
-                      placeholder="自定义压缩指令（可选，整个替换默认指令）"
-                      rows={2}
+                  <label className="mt-2 flex items-start gap-1.5 text-[11px] text-gray-400">
+                    <input
+                      type="checkbox"
+                      checked={keepSummaries}
+                      onChange={(e) => setKeepSummaries(e.target.checked)}
                       disabled={compressing}
-                      className="w-full resize-y rounded border border-gray-700 bg-gray-900 px-1.5 py-1 text-[11px] text-gray-200 placeholder:text-gray-600"
+                      className="mt-0.5 accent-indigo-500"
                     />
-                  </div>
-                  {borrowsHistory && (
+                    <span>保留已有摘要（只压最后一条摘要之后）</span>
+                  </label>
+                  {borrowsHistory && !keepSummaries && (
                     <p className="mt-1.5 text-[11px] text-gray-500">
-                      这是一个分支：借用的历史不能压缩，只能压缩分支自己的消息（填“只压缩最近 N 小时”）。
+                      这是一个分支：借用的历史不能整段压缩，请勾选上方选项只压缩分支自己的消息。
                     </p>
                   )}
                   {note && (
@@ -1138,5 +1135,18 @@ function compressSkipText(reason: string | undefined): string {
   if (reason.includes("not in this session")) {
     return "选中的消息不在这个会话的记录里，请刷新后重选";
   }
+  if (reason.includes("no completed turns after the last summary")) {
+    return "最后一条摘要之后没有已完成的轮次";
+  }
   return reason;
+}
+
+// Left-hand label of one summary-merge rule in the Overview breakdown:
+// "Summaries (3)" in the single-number mode, otherwise "<kind> → <into> (n)",
+// shortened to "<kind> (n)" when a rule merges a kind into itself.
+function breakdownLabel(item: SummaryBreakdownItem): string {
+  if (item.kind === null) return `Summaries (${item.count})`;
+  const kindLabel = Array.isArray(item.kind) ? item.kind.join(" + ") : item.kind;
+  const showInto = item.into !== null && item.into !== kindLabel;
+  return `${kindLabel}${showInto ? ` → ${item.into}` : ""} (${item.count})`;
 }
