@@ -57,9 +57,13 @@ function buildTree(entries: Entry[]): Node[] {
   const build = (session: Session, depth: number): Node | null => {
     if (visited.has(session.id)) return null; // cycle guard
     visited.add(session.id);
+    // Siblings are ordered by subtree activity, like the roots: the API does
+    // not promise an order, so a recently active child must not depend on
+    // where it happened to sit in the response.
     const children = (kids.get(session.id) ?? [])
       .map((c) => build(c, depth + 1))
-      .filter((n): n is Node => n !== null);
+      .filter((n): n is Node => n !== null)
+      .sort((a, b) => b.sortKey.localeCompare(a.sortKey));
     const latest = [ownActivity(session), ...children.map((c) => c.sortKey)].reduce(
       (a, b) => (b > a ? b : a),
     );
@@ -217,7 +221,9 @@ export default function LeftSessionSidebar() {
     // each element separately that crossing starts the hide timer and nothing
     // cancels it, so the panel closes with the pointer still inside it.
     <div
-      className={`fixed inset-y-0 left-0 z-40 ${WIDTH_CLASS}`}
+      // Collapsed, the hover region is only the strip: at panel width it would
+      // open for any pointer over the left 272px and cover the top nav.
+      className={`fixed inset-y-0 left-0 z-40 ${open ? WIDTH_CLASS : "w-3"}`}
       onMouseEnter={show}
       onMouseLeave={hideLater}
     >
