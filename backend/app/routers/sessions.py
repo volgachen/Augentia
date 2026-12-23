@@ -13,7 +13,9 @@ from app.db.deps import get_db
 from app.models.domain import Session, SessionStatus, MessageRole, AgentTemplate, AgentType
 from app.auth import is_websocket_authenticated
 from app.adapters.registry import AdapterRegistry, get_registry
-from app.core.session_config import ensure_session_config, write_session_config
+from app.core.session_config import (
+    ensure_session_config, session_config_path, write_session_config,
+)
 from app.plugins import session_settings
 from app.plugins.events import PluginEvent
 from app.plugins.host import PluginHost, SessionPluginInfo, get_plugin_host
@@ -868,6 +870,12 @@ async def _save_session_config(
     one, so handing it the bare file would drop every key the session
     inherits from its agent — the template's max_steps would become no step
     limit, its compression thresholds would go back to the defaults.
+
+    Nothing is written until the config is known to be acceptable to a live
+    adapter: the config itself is checked, then the merged config that the
+    adapter will actually run on. If hot-applying then fails, the file on
+    disk is put back exactly as it was and the caller gets a 400, so a
+    rejected save never leaves a broken config behind.
     """
     try:
         check_session_config(config)
@@ -881,16 +889,47 @@ async def _save_session_config(
                 host, config["plugins"], session_settings.plugins_section(stored))
         except session_settings.SessionPluginsError as e:
             raise HTTPException(status_code=400, detail={"message": "invalid plugin config", "errors": e.errors})
-    config = write_session_config(session_id, config)
+    # The merged config the adapter will run on, checked before anything is
+    # written: a value the agent makes invalid must not reach the disk.
+    merged = merged_runtime_config(config, agent)
+    try:
+        check_session_config(merged)
+    except SessionConfigError as e:
+        raise HTTPException(status_code=400,
+                            detail={"message": "invalid session config", "errors": e.errors})
     try:
         runner = registry.get(session_id)
     except KeyError:
         runner = None
-    if runner is not None:
-        # The final session config (after prepare_for_write), merged with the agent.
-        await runner.reload_config(merged_runtime_config(config, agent))
-    await host.sync_session_services(session_id)
+    # Keep the file's exact bytes to restore: `stored` went through
+    # ensure_session_config and may differ from what is on disk, and the
+    # written config carries plugin secrets that must not be replaced by
+    # their masked form.
+    path = session_config_path(session_id)
+    previous = path.read_bytes() if path.exists() else None
+    try:
+        write_session_config(session_id, config)
+        if runner is not None:
+            await runner.reload_config(merged)
+        await host.sync_session_services(session_id)
+    except (ValueError, SessionConfigError) as e:
+        _restore_session_config(path, previous)
+        errors = e.errors if isinstance(e, SessionConfigError) else [str(e)]
+        raise HTTPException(status_code=400,
+                            detail={"message": "invalid session config", "errors": errors})
+    except Exception:
+        _restore_session_config(path, previous)
+        raise
     return session_settings.mask_config(host, config)
+
+
+def _restore_session_config(path: Path, previous: bytes | None) -> None:
+    """Put the session config file back: the old bytes, or nothing if the save
+    created it."""
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(previous)
 
 
 @router.put("/{session_id}/config")
