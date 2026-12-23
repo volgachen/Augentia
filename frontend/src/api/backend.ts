@@ -5,10 +5,22 @@
 const STORAGE_KEY = "augentia.backend";
 export const DEFAULT_PORT = "12598";
 
-// Default: the same host the browser connected to, so the app works on any
-// machine in the LAN.
+// The Vite dev server (see vite.config.ts) runs on its own port and proxies
+// nothing, so during development the backend lives on DEFAULT_PORT of the
+// same host.
+const DEV_SERVER_PORT = "12599";
+
+// Default: whatever origin the page was served from. The backend hosts its
+// own frontend build, so API and WebSocket calls go to the same origin
+// whatever port or scheme that is — a domain on 80/443, the backend port
+// itself, or anything in between. Only the Vite dev server is a page
+// served from somewhere other than the backend, and it keeps pointing at
+// DEFAULT_PORT so local development is unchanged.
 export function defaultBackend(): string {
-  return `http://${window.location.hostname}:${DEFAULT_PORT}`;
+  if (window.location.port === DEV_SERVER_PORT) {
+    return `http://${window.location.hostname}:${DEFAULT_PORT}`;
+  }
+  return window.location.origin;
 }
 
 /**
