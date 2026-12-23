@@ -13,13 +13,17 @@ from app.db.deps import get_db
 from app.models.domain import Session, SessionStatus, MessageRole, AgentType
 from app.auth import is_websocket_authenticated
 from app.adapters.registry import AdapterRegistry, get_registry
-from app.core.session_config import ensure_session_config, write_session_config
+from app.core.session_config import (
+    ensure_session_config, session_config_path, write_session_config,
+)
 from app.plugins import session_settings
 from app.plugins.events import PluginEvent
 from app.plugins.host import PluginHost, SessionPluginInfo, get_plugin_host
 from app.core.session_share import read_share, write_share
 from app.core.session_prompt import effective_system_prompt, replace_runtime_working_dir
-from app.core.session_runtime import build_runner, get_or_rehydrate
+from app.core.session_runtime import (
+    build_runner, get_or_rehydrate, merged_runtime_config,
+)
 from app.core.branch_join import is_branch_summary, joined_result_for, joined_turn_rows
 from app.core import dispatching
 from app.core.compressed import COMPRESSED_BY, DELETED_BY, is_completed_mark, is_summary
@@ -857,8 +861,17 @@ async def _save_session_config(
     stored: dict,
     registry: AdapterRegistry,
     host: PluginHost,
+    agent: AgentTemplate | None = None,
 ) -> dict:
-    """Validate, write and hot-apply a whole session config; returns it masked."""
+    """Validate, write and hot-apply a whole session config; returns it masked.
+
+    Nothing is written until the config is known to be acceptable to a live
+    adapter: the config itself is checked, then the merged config (this
+    session's keys over the agent's runtime keys) that the adapter will
+    actually run on. If hot-applying then fails, the file on disk is put
+    back exactly as it was and the caller gets a 400, so a rejected save
+    never leaves a broken config behind.
+    """
     try:
         check_session_config(config)
     except SessionConfigError as e:
@@ -871,15 +884,46 @@ async def _save_session_config(
                 host, config["plugins"], session_settings.plugins_section(stored))
         except session_settings.SessionPluginsError as e:
             raise HTTPException(status_code=400, detail={"message": "invalid plugin config", "errors": e.errors})
-    config = write_session_config(session_id, config)
+    merged = merged_runtime_config(config, agent) if agent is not None else config
+    if agent is not None:
+        try:
+            check_session_config(merged)
+        except SessionConfigError as e:
+            raise HTTPException(status_code=400,
+                                detail={"message": "invalid session config", "errors": e.errors})
     try:
         runner = registry.get(session_id)
     except KeyError:
         runner = None
-    if runner is not None:
-        await runner.reload_config(config)
-    await host.sync_session_services(session_id)
+    # Keep the file's exact bytes to restore: `stored` went through
+    # ensure_session_config and may differ from what is on disk, and the
+    # written config carries plugin secrets that must not be replaced by
+    # their masked form.
+    path = session_config_path(session_id)
+    previous = path.read_bytes() if path.exists() else None
+    try:
+        write_session_config(session_id, config)
+        if runner is not None:
+            await runner.reload_config(merged)
+        await host.sync_session_services(session_id)
+    except (ValueError, SessionConfigError) as e:
+        _restore_session_config(path, previous)
+        errors = e.errors if isinstance(e, SessionConfigError) else [str(e)]
+        raise HTTPException(status_code=400,
+                            detail={"message": "invalid session config", "errors": errors})
+    except Exception:
+        _restore_session_config(path, previous)
+        raise
     return session_settings.mask_config(host, config)
+
+
+def _restore_session_config(path: Path, previous: bytes | None) -> None:
+    """Put the session config file back: the old bytes, or nothing if the save
+    created it."""
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(previous)
 
 
 @router.put("/{session_id}/config")
@@ -896,7 +940,7 @@ async def update_session_config(
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     stored = ensure_session_config(session_id, agent.config)
-    return await _save_session_config(session_id, body.config, stored, registry, host)
+    return await _save_session_config(session_id, body.config, stored, registry, host, agent)
 
 
 @router.get("/{session_id}/plugins", response_model=list[SessionPluginInfo], response_model_by_alias=True)
@@ -1314,23 +1358,8 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
     from app.core import session_runtime
     from app.core.session_config import ensure_session_config
 
-    # The merged config build_adapter runs on. main wraps this as
-    # merged_runtime_config; the common ancestor only has the helper.
-    merged = getattr(session_runtime, "merged_runtime_config", None)
-    if merged is not None:
-        config = merged(ensure_session_config(session.id, agent.config), agent)
-    else:
-        config = session_runtime._with_agent_keys(  # noqa: SLF001 — same keys as build_adapter
-            ensure_session_config(session.id, agent.config), agent, (
-                "max_steps", "compression_token_threshold", "compression_turn_threshold",
-                "summary_token_threshold", "summary_tiers",
-                "turn_compression_tool_call_threshold", "turn_compression_instruction",
-                "turn_compression_marker",
-                "compression_instruction", "compression_model", "compression_send_tools",
-                "compression_api_format",
-                "model_params", "compression_model_params",
-                "vision", "image_detail", "tool_image_limit", "tool_image_mode",
-                "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message"))
+    # The merged config build_adapter runs on.
+    config = merged_runtime_config(ensure_session_config(session.id, agent.config), agent)
     prompt = session.system_prompt_snapshot or effective_system_prompt(
         agent, session, session.additional_prompt, session.additional_prompt_path)
     tools, _warnings = resolve_tools(agent.tool_names)
