@@ -255,6 +255,14 @@ class SessionRunner:
         """The live adapter's context estimate (see CAgentAdapter)."""
         return await self._adapter.estimate_context_tokens()
 
+    async def turns_after_last_summary(self) -> int:
+        """Completed turns after the last range_summary (see SessionAgent)."""
+        return await self._adapter.turns_after_last_summary()
+
+    async def merge_summaries(self) -> None:
+        """Fold accumulated range summaries by tier (see CAgentAdapter)."""
+        await self._adapter.merge_summaries()
+
     @property
     def compression_token_threshold(self) -> int | None:
         return self._adapter.compression_token_threshold

@@ -209,6 +209,15 @@ export interface CompressOptions {
   // turns; otherwise the result is "skipped" with the reason.
   from_message_id?: string;
   through_message_id?: string;
+  // Keep the summaries already in the history and compress only what follows
+  // the last one. Exclusive with every option above. Result kind is "range";
+  // "skipped" with reason "no completed turns after the last summary" when
+  // there is nothing new to compress. A summary_kind string (e.g. "daily")
+  // starts after the last summary carrying that kind instead.
+  after_last_summary?: boolean | string;
+  // Label for the range summary this call produces. Blank is rejected (422);
+  // omitted, the new summary takes after_last_summary's kind.
+  summary_kind?: string | null;
 }
 
 export interface CompressResult {
@@ -220,6 +229,21 @@ export interface CompressResult {
   token_count_is_estimate?: boolean | null;
 }
 
+// One entry per configured summary-merge rule, showing how far the run of
+// trailing summaries is from the next merge. Every configured rule is
+// reported, including when it currently matches nothing (count 0).
+export interface SummaryBreakdownItem {
+  // The kind(s) this rule merges; null for the single-number mode, which
+  // counts every kind. An array means the kinds are counted together.
+  kind: string | string[] | null;
+  // The kind the merged summary gets; null in the single-number mode. The
+  // backend already resolves an omitted `into` (to kind, or its last element).
+  into: string | null;
+  count: number;
+  tokens: number;
+  token_threshold: number;
+}
+
 // GET /sessions/{id}/context-tokens: how many tokens the model would see on
 // its next call (system prompt + enabled tool definitions + active messages
 // and summaries). Counted with the same rule as the compression threshold.
@@ -229,6 +253,9 @@ export interface SessionContextTokens {
   compression_token_threshold: number | null;
   // The default counter estimates from UTF-8 JSON bytes / 3; show "≈".
   is_estimate: boolean;
+  // Empty when the session configures neither summary_tiers nor
+  // summary_token_threshold.
+  summary_breakdown?: SummaryBreakdownItem[];
 }
 
 export interface StreamEvent {

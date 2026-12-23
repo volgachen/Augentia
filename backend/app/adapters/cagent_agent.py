@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import inspect
 
-from cagent import BaseAgent, Tool
+from cagent import BaseAgent, Context, Tool
+from cagent.context import append_messages
 from cagent.images import Image
 from cagent.tools.base import ToolResult
 
+from app.adapters.cagent_store import DEFAULT_SUMMARY_KIND
 from app.adapters.plugin_hooks import ARGS_MODIFIED_KEY
 
 from app.adapters.tools.base import BaseTool, ToolOutput
@@ -208,6 +210,100 @@ def default_turn_compression_instruction(marker: str | None) -> str:
             else NO_MARKER_TURN_COMPRESSION_INSTRUCTION)
 
 
+def _last_kind(kind) -> str | None:
+    """The tier a merge writes into when `into` is not given: the kind, or
+    the last of a list of kinds."""
+    if isinstance(kind, (list, tuple)):
+        return kind[-1] if kind else None
+    return kind
+
+
+def _kind_list(kind) -> list[str]:
+    """A tier's kind as a list of kinds (a string is one kind)."""
+    if isinstance(kind, (list, tuple, set)):
+        return [k for k in kind]
+    return [kind]
+
+
+def _kind_rank(tiers: list) -> dict:
+    """How high each kind sits: 0 for a kind only ever an input (the lowest
+    tier), and the index of the last tier that writes it, plus one, for a kind
+    some tier merges into. hourly -> daily -> archive gives hourly 0, daily 1,
+    archive 2."""
+    rank: dict[str, int] = {}
+    for index, tier in enumerate(tiers):
+        for kind in _kind_list(tier.get("kind")):
+            rank.setdefault(kind, 0)
+        into = tier.get("into") or _last_kind(tier.get("kind"))
+        if isinstance(into, str) and into:
+            rank[into] = max(rank.get(into, 0), index + 1)
+    return rank
+
+
+def summary_breakdown(segments, kind_of, content_of, count, tiers, token_threshold):
+    """Per-tier progress toward the next merge, for the Overview panel.
+
+    `segments` are this session's own compression_segments (borrowed rows
+    excluded), `kind_of` / `content_of` read a segment's summary kind and
+    text, `count` is the token counter used for merging.
+
+    Only the run of consecutive summaries at the end of the history counts:
+    uncompressed turns after it are ignored, and scanning stops at the first
+    ordinary turn, so older summaries separated by one are not counted.
+
+    For a tier, scanning from the newest summary backwards:
+      - a summary whose kind the tier selects counts;
+      - a summary of a LOWER kind (one an earlier tier merges into a kind this
+        tier selects) is skipped: it will become a summary this tier counts
+        once the earlier tier has run;
+      - anything else (a higher or equal kind, or a kind no tier produces)
+        blocks: scanning stops there.
+    So [D1, D2, H1, H2] with hourly->daily and daily->archive reports
+    count=2 for daily->archive (H1, H2 skipped), while [D1, ARCHIVE1, D2]
+    reports count=1 (ARCHIVE1 blocks).
+
+    Returns one entry per configured tier, even when nothing matches; with
+    only summary_token_threshold configured, a single entry whose kind and
+    into are null and which counts every kind; [] when neither is set.
+    """
+    tail = list(segments)
+    while tail and not tail[-1]["range_summary"]:
+        tail = tail[:-1]
+    if tiers:
+        plans = [(tier.get("kind"), tier.get("into") or _last_kind(tier.get("kind")),
+                  tier.get("token_threshold")) for tier in tiers]
+        rank = _kind_rank(tiers)
+    elif token_threshold is not None:
+        plans = [(None, None, token_threshold)]
+        rank = {}
+    else:
+        return []
+    result = []
+    for kind, into, threshold in plans:
+        inputs = _kind_list(kind) if kind is not None else None
+        lowest = min((rank.get(k, 0) for k in inputs), default=0) if inputs else 0
+        matched = []
+        for seg in reversed(tail):
+            if not seg["range_summary"]:
+                break
+            actual = kind_of(seg)
+            if inputs is None or actual in inputs:
+                matched.append(seg)
+            elif rank.get(actual, 0) < lowest:
+                continue
+            else:
+                break
+        matched.reverse()
+        result.append({
+            "kind": kind,
+            "into": into,
+            "count": len(matched),
+            "tokens": count([content_of(seg) for seg in matched]),
+            "token_threshold": threshold,
+        })
+    return result
+
+
 def make_agent_class(
     adapter,
     *,
@@ -216,6 +312,8 @@ def make_agent_class(
     max_steps: int | None = None,
     compression_token_threshold: int | None = None,
     compression_turn_threshold: int | None = None,
+    summary_token_threshold: int | None = None,
+    summary_tiers: list | None = None,
     turn_compression_tool_call_threshold: int | None = None,
     turn_compression_instruction: str | None = None,
     turn_compression_marker: str | None = None,
@@ -264,6 +362,10 @@ def make_agent_class(
         # agent template config flips it on without code changes.
         COMPRESSION_TOKEN_THRESHOLD = compression_token_threshold
         COMPRESSION_TURN_THRESHOLD = compression_turn_threshold
+        # Merging earlier range summaries (see merge_summaries): a single
+        # token threshold over any kind, or per-kind tiers.
+        SUMMARY_TOKEN_THRESHOLD = summary_token_threshold
+        SUMMARY_TIERS = summary_tiers
         # Turn-scoped compression: once one turn makes this many tool calls,
         # the turn is replaced by a summary before turn_end (None disables).
         TURN_COMPRESSION_TOOL_CALL_THRESHOLD = turn_compression_tool_call_threshold
@@ -323,17 +425,329 @@ def make_agent_class(
                 return await super().call_summarizer(model, ctx, messages, instruction)
 
         @classmethod
+        def _own_segments(cls, ctx):
+            """compression_segments without any segment that holds a borrowed
+            row (a branch cannot compress its source's history)."""
+            borrowed = borrowed_ids() if borrowed_ids is not None else set()
+            return [seg for seg in cls.compression_segments(ctx)
+                    if not any(ctx.messages[i]["id"] in borrowed
+                               for i in range(seg["start"], seg["end"] + 1))]
+
+        @classmethod
+        def _summary_kind_of(cls, ctx, seg):
+            """summary_kind of the range_summary a segment is; "default" for a
+            row written before the key existed, None for a non-summary."""
+            if not seg["range_summary"]:
+                return None
+            return ((ctx.messages[seg["start"]].get("metadata") or {}).get("summary_kind")
+                    or DEFAULT_SUMMARY_KIND)
+
+        @classmethod
+        def select_after_last_summary(cls, ctx, kind=None):
+            """(start, end) for an incremental range, as one new range_summary.
+
+            With kind None: everything completed after the last live
+            range_summary of any kind; the end is the last completed turn.
+            With a kind string: everything after the last range_summary whose
+            summary_kind is that kind. Lower-tier summaries (hourly) inside
+            the window may be the end: they are what gets folded into the
+            higher tier (daily), so the end is the last completed segment of
+            any kind.
+
+            Segments that hold borrowed rows are left out. With no matching
+            range_summary at all the candidates are every non-borrowed
+            segment. None with ctx.compression_skip_reason when there is
+            nothing completed to compress.
+            """
+            segments = cls._own_segments(ctx)
+            last_summary = None
+            for k, seg in enumerate(segments):
+                if seg["range_summary"] and (kind is None or cls._summary_kind_of(ctx, seg) == kind):
+                    last_summary = k
+            candidates = segments[last_summary + 1:] if last_summary is not None else segments
+            first = last = None
+            for k, seg in enumerate(candidates):
+                if seg["completed"] and (kind is not None or not seg["range_summary"]):
+                    if first is None:
+                        first = k
+                    last = k
+            if first is None:
+                ctx.compression_skip_reason = "no completed turns after the last summary"
+                return None
+            return candidates[first]["start"], candidates[last]["end"]
+
+        @classmethod
+        def should_compress(cls, ctx):
+            # A manual whole-history compression (force_compression) keeps
+            # CAgent's rule. The threshold check at the end of a turn counts
+            # only the turns completed after the last range summary: the
+            # history before it is already summarized and stays as it is.
+            if ctx.force_compression:
+                return super().should_compress(ctx)
+            if ctx.stop_reason not in ("completed", "step_limit"):
+                return False
+            if cls.summaries_due_to_merge(ctx):
+                # The summaries themselves have piled up; that alone is a
+                # reason to run (launch_compression_task merges them).
+                return True
+            turns_after = cls.turns_after_last_summary(ctx)
+            if turns_after <= 0:
+                return False
+            return ((ctx.compression_token_threshold is not None and ctx.num_tokens is not None
+                     and ctx.num_tokens >= ctx.compression_token_threshold)
+                    or (ctx.compression_turn_threshold is not None
+                        and turns_after >= ctx.compression_turn_threshold))
+
+        @classmethod
+        def summaries_due_to_merge(cls, ctx):
+            """Whether merge_summaries would merge something now (the same
+            rule, without running it)."""
+            tiers = cls.SUMMARY_TIERS
+            if tiers:
+                plans = [(tier.get("kind"), tier.get("token_threshold")) for tier in tiers]
+            elif cls.SUMMARY_TOKEN_THRESHOLD is not None:
+                plans = [(None, cls.SUMMARY_TOKEN_THRESHOLD)]
+            else:
+                return False
+            for kind, threshold in plans:
+                run = cls._trailing_summary_run(ctx, kind)
+                if len(run) >= 2 and cls._summary_tokens_sync(ctx, run) >= threshold:
+                    return True
+            return False
+
+        @classmethod
+        def turns_after_last_summary(cls, ctx):
+            """Completed turns after the last live range_summary (borrowed or
+            not: a branch's own turns count), 0 when there are none."""
+            last = None
+            segments = cls.compression_segments(ctx)
+            for k, seg in enumerate(segments):
+                if seg["range_summary"]:
+                    last = k
+            tail = segments[last + 1:] if last is not None else segments
+            return sum(1 for seg in tail if seg["completed"] and not seg["range_summary"])
+
+        @classmethod
+        def _summary_tokens_sync(cls, ctx, segments):
+            """What _summary_tokens returns without a tokenizer, so that
+            should_compress and merge_summaries agree on the count: CAgent's
+            portable estimate over the same request shape (messages + tools)."""
+            import json
+            messages = [Context.summary_message(ctx.messages[seg["start"]]["content"])
+                        for seg in segments]
+            encoded = json.dumps({"messages": messages, "tools": []}, ensure_ascii=False)
+            return (len(encoded.encode("utf-8")) + 2) // 3
+
+        @classmethod
+        async def _summary_tokens(cls, ctx, segments, count_tokens=None):
+            """Context tokens of the summary rows these segments stand for."""
+            messages = [Context.summary_message(ctx.messages[seg["start"]]["content"])
+                        for seg in segments]
+            return await cls.count_context_tokens(messages, [], count_tokens)
+
+        @classmethod
+        def _kind_matches(cls, actual, kind):
+            """Whether a summary of kind `actual` is selected by a tier's kind:
+            None selects every kind, a string that kind, a list/tuple/set any
+            of them (a joint threshold over several kinds)."""
+            if kind is None:
+                return True
+            if isinstance(kind, (list, tuple, set)):
+                return actual in kind
+            return actual == kind
+
+        @classmethod
+        def _trailing_summary_run(cls, ctx, kind=None):
+            """The run of consecutive range_summary segments at the end of the
+            history, cut at the last summary whose kind `kind` does not select
+            (None selects all; a string one kind; a list any of them).
+            Uncompressed turns after the summaries stop the run."""
+            segments = cls._own_segments(ctx)
+            while segments and not segments[-1]["range_summary"]:
+                segments = segments[:-1]
+            run = []
+            for seg in reversed(segments):
+                if not seg["range_summary"]:
+                    break
+                if not cls._kind_matches(cls._summary_kind_of(ctx, seg), kind):
+                    break
+                run.append(seg)
+            return list(reversed(run))
+
+        @classmethod
+        def summary_breakdown(cls, ctx):
+            """Per-tier progress toward the next merge (see the module-level
+            summary_breakdown). Counts tokens exactly as merge_summaries does:
+            one count_context_tokens call per summary row."""
+            import json
+
+            def count(contents):
+                if not contents:
+                    return 0
+                messages = [Context.summary_message(text) for text in contents]
+                encoded = json.dumps({"messages": messages, "tools": []}, ensure_ascii=False)
+                return (len(encoded.encode("utf-8")) + 2) // 3
+
+            return summary_breakdown(
+                cls._own_segments(ctx),
+                lambda seg: cls._summary_kind_of(ctx, seg),
+                lambda seg: ctx.messages[seg["start"]]["content"],
+                count, cls.SUMMARY_TIERS, cls.SUMMARY_TOKEN_THRESHOLD)
+
+        @classmethod
+        async def merge_summaries(cls, store, ctx, model, *, count_tokens=None, instruction=None):
+            """Fold accumulated range summaries into one, by tier.
+
+            With SUMMARY_TIERS, each tier in order: the run of consecutive
+            summaries of its kind at the end of the history, at least two,
+            whose rows together reach token_threshold, becomes one summary
+            labelled `into`. A tier may then see the run it just produced
+            (hourly -> daily, then daily -> archive in the same pass). Without
+            tiers, SUMMARY_TOKEN_THRESHOLD applies the same rule to the run of
+            summaries of any kind; the merged row keeps the kind when every
+            merged row shared it. Each merge is one compress_range call, so
+            the merged summary takes the place of what it covered and the
+            originals are soft-deleted under it.
+            """
+            tiers = cls.SUMMARY_TIERS
+            if tiers:
+                # into defaults to the kind, or the last of a list of kinds.
+                plans = [(tier.get("kind"),
+                          tier.get("into") or _last_kind(tier.get("kind")),
+                          tier.get("token_threshold"), tier.get("instruction"))
+                         for tier in tiers]
+            elif cls.SUMMARY_TOKEN_THRESHOLD is not None:
+                plans = [(None, None, cls.SUMMARY_TOKEN_THRESHOLD, None)]
+            else:
+                return
+            for kind, into, threshold, tier_instruction in plans:
+                run = cls._trailing_summary_run(ctx, kind)
+                if len(run) < 2 or await cls._summary_tokens(ctx, run, count_tokens) < threshold:
+                    continue
+                # The merged summary keeps the merged rows' kind when they all
+                # share one (single-threshold mode); a tier names its target.
+                merged_kind = into
+                if merged_kind is None:
+                    kinds = {cls._summary_kind_of(ctx, seg) for seg in run}
+                    merged_kind = kinds.pop() if len(kinds) == 1 else DEFAULT_SUMMARY_KIND
+                # compress_range reports through ctx; remember what L1 did.
+                applied_before = ctx.compression_applied
+                ctx.compression_applied = False
+                # The store labels the range_summary it saves with this (a
+                # compress_range call cannot carry metadata).
+                prior_kind = getattr(store, "pending_summary_kind", None)
+                if hasattr(store, "pending_summary_kind"):
+                    store.pending_summary_kind = merged_kind
+                try:
+                    await cls.compress_range(store, ctx, model, run[0]["start"], run[-1]["end"],
+                                             count_tokens=count_tokens,
+                                             instruction=tier_instruction or instruction or cls.COMPRESSION_INSTRUCTION)
+                finally:
+                    if hasattr(store, "pending_summary_kind"):
+                        store.pending_summary_kind = prior_kind
+                merged_ok = ctx.compression_applied
+                ctx.compression_applied = applied_before or merged_ok
+                if not merged_ok:
+                    # Not shorter, interrupted, or a provider failure: the
+                    # summaries stay as they were; the next check may retry.
+                    continue
+            ctx.compression_error = None
+
+        @classmethod
         async def launch_compression_task(cls, store, ctx, model, **kwargs):
             # Whole-history compression summarizes everything up to a turn
             # boundary, borrowed rows included; a branch can't replace those.
             # Skipped (threshold-triggered or manual); range compression of
             # the branch's own turns still works.
+            if not ctx.force_compression:
+                # Threshold-triggered at the end of a turn: an incremental
+                # range (everything after the last range_summary) rather than
+                # a whole-history summary, so earlier summaries stay. Then the
+                # accumulated summaries may themselves be due to merge.
+                selected = cls.select_after_last_summary(ctx)
+                if selected is not None:
+                    await cls.compress_range(store, ctx, model, *selected,
+                                             count_tokens=kwargs.get("count_tokens"),
+                                             instruction=kwargs.get("instruction") or cls.COMPRESSION_INSTRUCTION)
+                await cls.merge_summaries(store, ctx, model,
+                                          count_tokens=kwargs.get("count_tokens"),
+                                          instruction=kwargs.get("instruction"))
+                return
             if borrowed_ids is not None and borrowed_ids():
                 ctx.compression_skip_reason = (
                     "this branch borrows its earlier history, which it cannot compress; "
                     "compress only recent turns (since / hours) instead")
                 return
-            return await super().launch_compression_task(store, ctx, model, **kwargs)
+            return await cls._whole_history_compression(store, ctx, model, **kwargs)
+
+        @classmethod
+        async def _whole_history_compression(cls, store, ctx, model, *, count_tokens=None,
+                                             instruction=None):
+            """BaseAgent.launch_compression_task with one fix.
+
+            CAgent builds its `candidate` context as ctx.messages + the
+            completion mark before that mark has an id, then projects it.
+            Context.model_messages only reads ["id"] from every row once some
+            range summary listed replaced_message_ids, so on a session that
+            already holds a range summary the projection raises KeyError and
+            the whole-history compression fails. Give the preview an id.
+            Everything else is CAgent's.
+            """
+            from cagent.context import is_compressible_turn_end
+            from cagent.storage import maybe_await
+            import logging as _logging
+
+            logger = _logging.getLogger("cagent.agent")
+            try:
+                if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
+                    ctx.stop("interrupted")
+                    return
+                through = next(m["id"] for m in reversed(ctx.messages)
+                               if is_compressible_turn_end(m))
+                boundary = next(i for i, m in enumerate(ctx.messages) if m["id"] == through)
+                messages = Context(ctx.session_id, messages=ctx.messages[:boundary + 1],
+                                   system_prompt=ctx.system_prompt,
+                                   tool_image_limit=ctx.tool_image_limit).model_messages()
+                started = (await append_messages(store, ctx, [{
+                    "role": "mark", "name": "compression_started",
+                    "metadata": {"through_message_id": through},
+                }]))[0]
+                before = await cls.count_context_tokens(
+                    ctx.model_messages(), cls.tool_definitions(ctx), count_tokens)
+                messages = await cls.prepare_model_messages(store, ctx, messages)
+                output = await cls.call_summarizer(
+                    model, ctx, messages, instruction or cls.COMPRESSION_INSTRUCTION)
+                if (not isinstance(output, dict) or not isinstance(output.get("content"), str)
+                        or not output["content"].strip() or output.get("tool_calls")):
+                    raise ValueError("Compression must return non-empty text without tool calls")
+                if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
+                    ctx.stop("interrupted")
+                    return
+                completion = {
+                    "role": "mark", "name": "compression_completed", "content": output["content"].strip(),
+                    "metadata": {"compression_id": started["id"], "through_message_id": through},
+                }
+                candidate = Context(ctx.session_id, messages=ctx.messages + [
+                    # The preview needs an id to survive projection (see above).
+                    {**completion, "id": f"preview_{ctx.turn_id}"}],
+                    system_prompt=ctx.system_prompt, tool_image_limit=ctx.tool_image_limit)
+                after = await cls.count_context_tokens(
+                    candidate.model_messages(), cls.tool_definitions(ctx), count_tokens)
+                if after >= before:
+                    raise ValueError("Summary did not reduce context tokens")
+                if await maybe_await(store.get_status(ctx.session_id)) == "INTERRUPTED":
+                    ctx.stop("interrupted")
+                    return
+                completion["metadata"].update(
+                    num_tokens_before=before, num_tokens_after=after,
+                    token_count_is_estimate=count_tokens is None, usage=output.get("usage"))
+                await append_messages(store, ctx, [completion])
+                ctx.num_tokens = after
+                ctx.compression_applied = True
+                ctx.compression_kind = "session"
+            except Exception as exc:
+                ctx.compression_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Compression failed for %s: %s", ctx.session_id, ctx.compression_error)
 
         @classmethod
         def select_compression_range(cls, ctx, since, until=None):

@@ -23,6 +23,7 @@ Run from backend/:  python scripts/test_context_tokens.py
 """
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 import sys
 import tempfile
 
@@ -45,6 +46,7 @@ from app.routers.sessions import (
 from _common import fail, ok, section
 
 FAILURES: list[str] = []
+T0 = datetime(2026, 11, 16, tzinfo=timezone.utc)
 
 
 def check(condition: bool, label: str) -> None:
@@ -288,6 +290,132 @@ async def main() -> int:
             check(r_branch["context_tokens"] >= base,
                   f"the branch carries its borrowed prefix ({r_branch['context_tokens']})")
             check(isinstance(r_branch["context_tokens"], int), "branch count is an integer")
+            section("summary_breakdown: neither key configured -> []")
+            plain = await db.get_session("plain")
+            r = await tokens(db, registry, "plain")
+            check(r.get("summary_breakdown") == [], f"no tiers and no threshold -> [] ({r.get('summary_breakdown')})")
+
+            section("summary_breakdown: summary_token_threshold alone")
+            # Three summaries in a row, then an uncompressed turn after them.
+            st_agent = await db.create_agent(AgentTemplate(
+                name="bd-single", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {}, "summary_token_threshold": 40000},
+                openai_model="test-model"))
+            await db.create_session(st_agent.id, working_dir=tmp, session_id="bd1")
+            await build_runner(await db.get_session("bd1"), st_agent, db, registry)
+
+            async def seed_summary(sid, text, at_hours, kind=None):
+                metadata = {"cagent_name": "range_summary", "replaced_message_ids": [],
+                            "since": T0.isoformat(), "through_message_id": None}
+                if kind is not None:
+                    metadata["summary_kind"] = kind
+                return await db.add_message(sid, MessageRole.USER, text,
+                                            created_at=T0 + timedelta(hours=at_hours), metadata=metadata)
+
+            async def end_mark(sid, turn_id, at):
+                await db.add_message(sid, MessageRole.MARK, json.dumps({"name": "turn_end", "metadata": {
+                    "turn_id": turn_id, "stop_reason": "completed", "turn_compression_applied": False,
+                    "num_tokens": 1, "token_count_is_estimate": True, "token_count_error": None,
+                    "usage": []}, "content": ""}), created_at=at)
+
+            await seed_summary("bd1", "S1 " + "x" * 100, 1)
+            r = await tokens(db, registry, "bd1")
+            bd = r["summary_breakdown"]
+            check(len(bd) == 1, f"one entry for the single threshold ({len(bd)})")
+            check(bd and bd[0]["kind"] is None and bd[0]["into"] is None,
+                  f"kind and into are null ({bd[0]['kind']!r}, {bd[0]['into']!r})" if bd else "no entry")
+            check(bd and bd[0]["count"] == 1, f"one summary counted ({bd[0]['count'] if bd else None})")
+            check(bd and bd[0]["tokens"] > 0, f"its tokens are counted ({bd[0]['tokens'] if bd else None})")
+            check(bd and bd[0]["token_threshold"] == 40000, "the threshold is reported")
+
+            await seed_summary("bd1", "S2 " + "x" * 100, 2)
+            await seed_summary("bd1", "S3 " + "x" * 100, 3)
+            r = await tokens(db, registry, "bd1")
+            check(r["summary_breakdown"][0]["count"] == 3, f"three summaries counted ({r['summary_breakdown'][0]['count']})")
+
+            # An uncompressed turn after them: still counted, the turn ignored.
+            await db.add_message("bd1", MessageRole.USER, "after", created_at=T0 + timedelta(hours=4))
+            await db.add_message("bd1", MessageRole.AGENT, json.dumps({"role": "assistant", "content": "re"}),
+                                 created_at=T0 + timedelta(hours=4, seconds=1))
+            await end_mark("bd1", "tbd1", T0 + timedelta(hours=4, seconds=2))
+            r = await tokens(db, registry, "bd1")
+            check(r["summary_breakdown"][0]["count"] == 3,
+                  f"a turn after the summaries does not change the count ({r['summary_breakdown'][0]['count']})")
+
+            # An older summary separated by a turn is not counted.
+            await db.add_message("bd1", MessageRole.USER, "middle", created_at=T0 + timedelta(hours=5))
+            await end_mark("bd1", "tbd2", T0 + timedelta(hours=5, seconds=2))
+            await seed_summary("bd1", "S4 " + "x" * 100, 6)
+            r = await tokens(db, registry, "bd1")
+            check(r["summary_breakdown"][0]["count"] == 1,
+                  f"only the run after the last turn counts ({r['summary_breakdown'][0]['count']})")
+
+            section("summary_breakdown: tiers, one entry each, even when empty")
+            t_agent = await db.create_agent(AgentTemplate(
+                name="bd-tiers", description="", agent_type=AgentType.TOOL_USE,
+                system_prompt="You are a test agent.", tool_names=[],
+                config={"tool_approvals": {},
+                        "summary_tiers": [
+                            {"kind": "hourly", "into": "daily", "token_threshold": 40000},
+                            {"kind": "daily", "into": "archive", "token_threshold": 80000},
+                            {"kind": ["L1", "L2"], "into": "L3", "token_threshold": 60000},
+                            {"kind": "default", "token_threshold": 10},
+                        ]},
+                openai_model="test-model"))
+            await db.create_session(t_agent.id, working_dir=tmp, session_id="bd2")
+            await build_runner(await db.get_session("bd2"), t_agent, db, registry)
+            r = await tokens(db, registry, "bd2")
+            bd = r["summary_breakdown"]
+            check(len(bd) == 4, f"one entry per tier, even with nothing to count ({len(bd)})")
+            check(all(e["count"] == 0 and e["tokens"] == 0 for e in bd),
+                  f"empty tiers report 0/0 ({[(e['count'], e['tokens']) for e in bd]})")
+            check(bd[0]["kind"] == "hourly" and bd[0]["into"] == "daily", "kind kept as configured, into resolved")
+            check(bd[1]["kind"] == "daily" and bd[1]["into"] == "archive", "the second tier is reported")
+            check(bd[2]["kind"] == ["L1", "L2"] and bd[2]["into"] == "L3", "a list kind is kept as the list")
+            check(bd[3]["kind"] == "default" and bd[3]["into"] == "default",
+                  f"into defaults to the kind ({bd[3]['into']!r})")
+
+            section("summary_breakdown: default kind, and a lower tier is skipped")
+            await seed_summary("bd2", "D1 " + "x" * 100, 1, kind="daily")
+            await seed_summary("bd2", "D2 " + "x" * 100, 2, kind="daily")
+            await seed_summary("bd2", "H1 " + "x" * 100, 3, kind="hourly")
+            await seed_summary("bd2", "H2 " + "x" * 100, 4, kind="hourly")
+            r = await tokens(db, registry, "bd2")
+            bd = {tuple(e["kind"]) if isinstance(e["kind"], list) else e["kind"]: e for e in r["summary_breakdown"]}
+            check(bd["hourly"]["count"] == 2, f"hourly counts H1 + H2 ({bd['hourly']['count']})")
+            check(bd["daily"]["count"] == 2,
+                  f"daily counts D1 + D2, skipping the trailing hourlies ({bd['daily']['count']})")
+            check(bd["default"]["count"] == 0, "no default summaries, so 0")
+
+            section("summary_breakdown: a higher or foreign kind blocks")
+            await db.create_session(t_agent.id, working_dir=tmp, session_id="bd3")
+            await build_runner(await db.get_session("bd3"), t_agent, db, registry)
+            await seed_summary("bd3", "D1 " + "x" * 100, 1, kind="daily")
+            await seed_summary("bd3", "A1 " + "x" * 100, 2, kind="archive")
+            await seed_summary("bd3", "D2 " + "x" * 100, 3, kind="daily")
+            r = await tokens(db, registry, "bd3")
+            bd = {tuple(e["kind"]) if isinstance(e["kind"], list) else e["kind"]: e for e in r["summary_breakdown"]}
+            check(bd["daily"]["count"] == 1,
+                  f"the archive between them blocks: only D2 counts ({bd['daily']['count']})")
+
+            section("summary_breakdown: an unlabelled summary is 'default'")
+            await db.create_session(t_agent.id, working_dir=tmp, session_id="bd4")
+            await build_runner(await db.get_session("bd4"), t_agent, db, registry)
+            await seed_summary("bd4", "U1 " + "x" * 100, 1)          # no summary_kind at all
+            await seed_summary("bd4", "U2 " + "x" * 100, 2)
+            r = await tokens(db, registry, "bd4")
+            bd = {tuple(e["kind"]) if isinstance(e["kind"], list) else e["kind"]: e for e in r["summary_breakdown"]}
+            check(bd["default"]["count"] == 2, f"both unlabelled summaries count as default ({bd['default']['count']})")
+
+            section("summary_breakdown: live and offline paths agree")
+            live = await tokens(db, registry, "bd2")
+            await registry.remove("bd2")
+            offline = await tokens(db, registry, "bd2")
+            check(live["summary_breakdown"] == offline["summary_breakdown"],
+                  f"same breakdown with and without a runner ({live['summary_breakdown']} vs {offline['summary_breakdown']})")
+            check(live["context_tokens"] == offline["context_tokens"], "and the same context_tokens")
+
     finally:
         cagent_adapter_module._make_model = original
         for sid in list(getattr(registry, "_runners", {})):

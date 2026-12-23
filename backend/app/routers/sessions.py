@@ -149,6 +149,16 @@ class CompressRequest(BaseModel):
     # and the result says why. Excludes since / hours / until.
     from_message_id: str | None = None
     through_message_id: str | None = None
+    # Compress the completed turns after the last range_summary into one new
+    # range_summary, leaving earlier summaries in place (the incremental mode
+    # the threshold uses). Excludes since / hours / until and the span.
+    # True: after the last range_summary of any kind. A non-empty string
+    # (e.g. "daily"): after the last range_summary whose summary_kind is it,
+    # so lower-tier summaries (hourly) can be folded into a higher one.
+    after_last_summary: bool | str = False
+    # Label for the range_summary this call writes (metadata.summary_kind);
+    # with after_last_summary="daily" the default is "daily". Blank -> 422.
+    summary_kind: str | None = None
 
 
 class RetryMessageRequest(BaseModel):
@@ -1257,7 +1267,14 @@ async def get_session_context_tokens(
     tokenizer is injected).
 
         {"context_tokens": 18420, "compression_token_threshold": 60000,
-         "is_estimate": true}
+         "is_estimate": true, "summary_breakdown": [...]}
+
+    summary_breakdown is one entry per configured tier (or a single entry
+    with kind and into null for summary_token_threshold alone; [] when
+    neither is set): {"kind", "into", "count", "tokens", "token_threshold"}.
+    count and tokens are the run of summaries at the end of the history
+    that the tier would merge now; see cagent_agent.summary_breakdown for
+    how lower tiers are skipped.
 
     compression_token_threshold is the session's effective value (its
     config.json over the agent template's), null when compression by tokens
@@ -1290,6 +1307,7 @@ async def get_session_context_tokens(
         "context_tokens": estimate["context_tokens"],
         "compression_token_threshold": threshold,
         "is_estimate": estimate["is_estimate"],
+        "summary_breakdown": estimate.get("summary_breakdown", []),
     }
 
 
@@ -1316,6 +1334,7 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
         config = session_runtime._with_agent_keys(  # noqa: SLF001 — same keys as build_adapter
             ensure_session_config(session.id, agent.config), agent, (
                 "max_steps", "compression_token_threshold", "compression_turn_threshold",
+                "summary_token_threshold", "summary_tiers",
                 "turn_compression_tool_call_threshold", "turn_compression_instruction",
                 "turn_compression_marker",
                 "compression_instruction", "compression_model", "compression_send_tools",
@@ -1339,7 +1358,41 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
     tokens = await BaseAgent.count_context_tokens(messages, tool_defs, None)
     threshold = config.get("compression_token_threshold")
     threshold = threshold if isinstance(threshold, int) and not isinstance(threshold, bool) else None
-    return {"context_tokens": tokens, "is_estimate": True}, threshold
+    breakdown = _offline_summary_breakdown(ctx, config, store.borrowed_ids)
+    return {"context_tokens": tokens, "is_estimate": True, "summary_breakdown": breakdown}, threshold
+
+
+def _offline_summary_breakdown(ctx, config, borrowed: set) -> list:
+    """summary_breakdown for a session without a live runner: the same module
+    function the SessionAgent uses, over this session's own segments
+    (borrowed ids come from the store's last list_messages, as the live path
+    reads them)."""
+    import json
+
+    from cagent import BaseAgent, Context
+
+    from app.adapters.cagent_agent import summary_breakdown
+
+    segments = [seg for seg in BaseAgent.compression_segments(ctx)
+                if not any(ctx.messages[i]["id"] in borrowed
+                           for i in range(seg["start"], seg["end"] + 1))]
+
+    def kind_of(seg):
+        if not seg["range_summary"]:
+            return None
+        return ((ctx.messages[seg["start"]].get("metadata") or {}).get("summary_kind")
+                or "default")
+
+    def count(contents):
+        if not contents:
+            return 0
+        messages = [Context.summary_message(text) for text in contents]
+        encoded = json.dumps({"messages": messages, "tools": []}, ensure_ascii=False)
+        return (len(encoded.encode("utf-8")) + 2) // 3
+
+    return summary_breakdown(
+        segments, kind_of, lambda seg: ctx.messages[seg["start"]]["content"], count,
+        config.get("summary_tiers"), config.get("summary_token_threshold"))
 
 
 @router.get("/{session_id}/failed-joins")
@@ -1747,6 +1800,21 @@ def _deletion_group(messages: list, index: int) -> list[str]:
     return ids
 
 
+def _after_last_summary_kind(value) -> bool | str | None:
+    """CompressRequest.after_last_summary normalised: False, True, or the kind
+    string to start after; None when the value is invalid (blank)."""
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        kind = value.strip()
+        if kind.lower() in ("true", "false"):
+            return kind.lower() == "true"
+        return kind or None
+    return None
+
+
 @router.post("/{session_id}/compress")
 async def compress_session(
     session_id: str,
@@ -1768,6 +1836,18 @@ async def compress_session(
     of whole turns into a range summary in its place.
     """
     body = body or CompressRequest()
+    after_kind = _after_last_summary_kind(body.after_last_summary)
+    if after_kind is None:
+        raise HTTPException(status_code=422, detail="after_last_summary must be true or a non-empty kind")
+    summary_kind = (body.summary_kind or "").strip() or None
+    if body.summary_kind is not None and summary_kind is None:
+        raise HTTPException(status_code=422, detail="summary_kind must be a non-empty string")
+    if after_kind is not False and (body.since is not None or body.hours is not None
+                                    or body.until is not None
+                                    or body.from_message_id is not None
+                                    or body.through_message_id is not None):
+        raise HTTPException(status_code=422,
+                            detail="after_last_summary excludes since / hours / until and a message span")
     span = None
     if body.from_message_id is not None or body.through_message_id is not None:
         if not (body.from_message_id and body.through_message_id):
@@ -1804,6 +1884,11 @@ async def compress_session(
         options["instruction"] = instruction
     if span is not None:
         options["span"] = span
+    if after_kind is not False:
+        # True (any kind) or the kind string to start after.
+        options["after_last_summary"] = after_kind
+    if summary_kind is not None:
+        options["summary_kind"] = summary_kind
     try:
         session = await db.get_session(session_id)
         agent = await db.get_agent(session.agent_id)
