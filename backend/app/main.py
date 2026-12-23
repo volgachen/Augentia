@@ -17,6 +17,7 @@ from app.adapters.registry import get_registry as get_session_registry
 from app.adapters.openai_client import close_shared_clients
 from app.plugins.host import get_plugin_host
 from app.routers import agents, attachments, auth, sessions, share, fs, plugins, tools, tasks
+from app.static_host import mount_frontend
 
 
 @asynccontextmanager
@@ -95,3 +96,8 @@ app.include_router(attachments.router, prefix="/api/v1")
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+# Last, after every router: its catch-all GET must not shadow any API route.
+# Serves frontend/dist when present; a no-op during Vite development.
+mount_frontend(app)
