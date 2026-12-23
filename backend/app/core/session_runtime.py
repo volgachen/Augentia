@@ -213,12 +213,7 @@ async def maybe_compress_after_join(runner: SessionRunner, db: IAgentDatabase, s
     try:
         session = await db.get_session(session_id)
         agent = await db.get_agent(session.agent_id)
-        merged = globals().get("merged_runtime_config")
-        if merged is not None:
-            config = merged(ensure_session_config(session_id, agent.config), agent)
-        else:
-            config = _with_agent_keys(ensure_session_config(session_id, agent.config), agent, (
-                "compression_token_threshold", "compression_turn_threshold"))
+        config = merged_runtime_config(ensure_session_config(session_id, agent.config), agent)
         token_threshold = config.get("compression_token_threshold")
         turn_threshold = config.get("compression_turn_threshold")
         due = False

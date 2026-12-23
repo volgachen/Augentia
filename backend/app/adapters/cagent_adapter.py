@@ -57,6 +57,21 @@ logger = logging.getLogger("augentia.adapter.cagent")
 _TOOL_RESULT_MAX = 8000
 _EVENT_QUEUE_MAX = 256
 _FROM_SESSION_RE = re.compile(r"^\[from-session:([^\]]+)\]\s")
+# No step limit by default: an absent key and an explicit null both mean
+# "unlimited" (CAgent's None).
+_DEFAULT_MAX_STEPS = None
+
+
+def _max_steps(config: dict) -> int | None:
+    """The step limit for the generated agent class.
+
+    An absent key keeps the default (no limit); an explicit null also means
+    no limit (CAgent's None). Never int(None).
+    """
+    if "max_steps" not in config:
+        return _DEFAULT_MAX_STEPS
+    value = config["max_steps"]
+    return None if value is None else int(value)
 # STATUS payload after a turn that compressed history (clients reload it).
 HISTORY_COMPRESSED = "history_compressed"
 # STATUS events around a summarizer call (the stored status is COMPRESSING
@@ -388,7 +403,7 @@ class CAgentAdapter(BaseAgentAdapter):
         self._db = db
         self._tool_names = tool_names
         self._config = config or {}
-        self._approval_overrides: dict[str, bool] = dict(self._config.get("tool_approvals", {}))
+        self._approval_overrides: dict[str, bool] = dict(self._config.get("tool_approvals") or {})
         self._requires_approval: dict[str, bool] = {}
         self._model_name = model
         self._base_url = base_url
@@ -450,7 +465,9 @@ class CAgentAdapter(BaseAgentAdapter):
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
             raise ValueError("config.tool_image_limit must be a non-negative integer or null")
         self._tool_image_limit = limit
-        mode = cfg.get("tool_image_mode", "inline")
+        # A null key means "not set", like an absent one: the Config tab
+        # writes explicit nulls for every field the user left empty.
+        mode = cfg.get("tool_image_mode") or "inline"
         if mode not in ("inline", "user_message"):
             raise ValueError("config.tool_image_mode must be 'inline' or 'user_message'")
         self._tool_image_mode = mode
@@ -468,7 +485,8 @@ class CAgentAdapter(BaseAgentAdapter):
             name="Augentia Agent",
             system_prompt=self._system_prompt or "",
             # None (key absent, or null in the config) means no step limit.
-            max_steps=self._config.get("max_steps"),
+            # Never int(None).
+            max_steps=_max_steps(self._config),
             compression_token_threshold=self._config.get("compression_token_threshold"),
             compression_turn_threshold=self._config.get("compression_turn_threshold"),
             summary_token_threshold=self._config.get("summary_token_threshold"),
@@ -759,7 +777,7 @@ class CAgentAdapter(BaseAgentAdapter):
 
     async def reload_config(self, config: dict) -> None:
         self._config = config or {}
-        self._approval_overrides = dict(self._config.get("tool_approvals", {}))
+        self._approval_overrides = dict(self._config.get("tool_approvals") or {})
         self._requires_approval = {
             tool.name: self._approval_overrides.get(tool.name, tool.requires_approval)
             for tool in self._tools
