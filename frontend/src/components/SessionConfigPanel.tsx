@@ -23,11 +23,15 @@ interface Spec {
   hint?: string;
   // Every kind treats an empty draft as "this session does not set it": the
   // key is deleted on save, so the agent template (or the engine default)
-  // applies. Nothing is ever written as an explicit null.
+  // applies. The one null this panel can write is a zeroIsNull field.
   // "int": number; "text": string; "json": object; "json[]": array, both
   // rendered as pretty JSON; "enum": one of `options`; "bool": tri-state
   // (follow the agent / true / false).
   kind: "int" | "text" | "json" | "json[]" | "enum" | "bool";
+  // Only for "int": "0" is shorthand for "no limit" and is saved as null,
+  // which is how the backend spells it (cagent_adapter._max_steps). An
+  // empty draft still deletes the key, so "follow the agent" is unchanged.
+  zeroIsNull?: boolean;
   // For "enum": the accepted values, and what the engine does when neither
   // the session nor the agent sets the key.
   options?: { value: string; label: string }[];
@@ -125,8 +129,9 @@ const SPECS: Spec[] = [
   {
     key: "max_steps",
     label: "Max steps per turn",
-    hint: "一轮里最多几次模型调用。留空＝跟随 agent。",
+    hint: "一轮里最多几次模型调用。留空＝跟随 agent；填 0＝不限步数。",
     kind: "int",
+    zeroIsNull: true,
     group: "Limits",
   },
   {
@@ -241,7 +246,9 @@ function explainSaveError(message: string): string[] {
 
 function toText(spec: Spec, value: unknown): string {
   // A stored null is "not set" just like an absent key: an empty draft, which
-  // deletes the key on save.
+  // deletes the key on save. On a zeroIsNull field a null means "no limit",
+  // so it shows as the "0" that writes it and must not be read as blank.
+  if (value === null && spec.zeroIsNull) return "0";
   if (value === undefined || value === null) return "";
   if (spec.kind === "json" || spec.kind === "json[]") return JSON.stringify(value, null, 2);
   if (spec.kind === "bool") return value === true ? "true" : value === false ? "false" : "";
@@ -296,6 +303,8 @@ function fromText(spec: Spec, text: string): { value?: unknown; error?: string }
   if (spec.kind === "int") {
     const n = Number(trimmed);
     if (!Number.isInteger(n) || n < 0) return { error: `${spec.label} 需要非负整数` };
+    // "0" is the shorthand for "no limit": saved as null, never as 0.
+    if (spec.zeroIsNull && n === 0) return { value: null };
     return { value: n };
   }
   if (spec.kind === "enum") {
@@ -457,6 +466,9 @@ export default function SessionConfigPanel({ session }: { session: Session }) {
                   const setValue = (v: string) => {
                     setDraft((d) => ({ ...d, [spec.key]: v }));
                     setSaved(false);
+                    // A backend 400 box describes the save that just failed;
+                    // editing means the user is addressing it, so drop it.
+                    setErrors([]);
                   };
                   return (
                     <div key={spec.key} className="flex flex-col gap-1">
@@ -632,27 +644,32 @@ function EffectiveValue({
   onCopy: () => void;
 }) {
   const hasDraft = draft.trim() !== "";
-  const hasAgent = agentValue !== undefined && agentValue !== null;
+  // On a zeroIsNull field a null is a real value ("no limit"), not "unset".
+  const agentIsNoLimit = spec.zeroIsNull === true && agentValue === null;
+  const hasAgent = agentIsNoLimit || (agentValue !== undefined && agentValue !== null);
   const shorten = (text: string) => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
 
   if (hasDraft) {
+    const shown = spec.zeroIsNull && draft.trim() === "0" ? "不限步数" : shorten(draft);
     return (
       <div className="flex items-start gap-1.5 text-[10px] leading-3.5 text-emerald-300/80">
         <span className="min-w-0 flex-1 break-words" title={draft}>
-          生效：{shorten(draft)}（来自本会话）
+          生效：{shown}（来自本会话）
         </span>
       </div>
     );
   }
   if (hasAgent) {
     const text = toText(spec, agentValue);
+    const shown = agentIsNoLimit ? "不限步数" : shorten(text);
     return (
       <div className="flex items-start gap-1.5 text-[10px] leading-3.5 text-sky-300/80">
         <span className="min-w-0 flex-1 break-words" title={text}>
-          生效：{shorten(text)}（继承自 agent 模板）
+          生效：{shown}（继承自 agent 模板）
         </span>
         <button
           type="button"
+          data-testid={`copy-${spec.key}`}
           onClick={onCopy}
           className="shrink-0 rounded border border-gray-700 px-1 text-[10px] text-gray-300 hover:border-gray-500"
         >
