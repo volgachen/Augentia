@@ -1256,7 +1256,14 @@ async def get_session_context_tokens(
     tokenizer is injected).
 
         {"context_tokens": 18420, "compression_token_threshold": 60000,
-         "is_estimate": true}
+         "is_estimate": true, "summary_breakdown": [...]}
+
+    summary_breakdown is one entry per configured tier (or a single entry
+    with kind and into null for summary_token_threshold alone; [] when
+    neither is set): {"kind", "into", "count", "tokens", "token_threshold"}.
+    count and tokens are the run of summaries at the end of the history
+    that the tier would merge now; see cagent_agent.summary_breakdown for
+    how lower tiers are skipped.
 
     compression_token_threshold is the session's effective value (its
     config.json over the agent template's), null when compression by tokens
@@ -1289,6 +1296,7 @@ async def get_session_context_tokens(
         "context_tokens": estimate["context_tokens"],
         "compression_token_threshold": threshold,
         "is_estimate": estimate["is_estimate"],
+        "summary_breakdown": estimate.get("summary_breakdown", []),
     }
 
 
@@ -1315,6 +1323,7 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
         config = session_runtime._with_agent_keys(  # noqa: SLF001 — same keys as build_adapter
             ensure_session_config(session.id, agent.config), agent, (
                 "max_steps", "compression_token_threshold", "compression_turn_threshold",
+                "summary_token_threshold", "summary_tiers",
                 "turn_compression_tool_call_threshold", "turn_compression_instruction",
                 "turn_compression_marker",
                 "compression_instruction", "compression_model", "compression_send_tools",
@@ -1338,7 +1347,41 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
     tokens = await BaseAgent.count_context_tokens(messages, tool_defs, None)
     threshold = config.get("compression_token_threshold")
     threshold = threshold if isinstance(threshold, int) and not isinstance(threshold, bool) else None
-    return {"context_tokens": tokens, "is_estimate": True}, threshold
+    breakdown = _offline_summary_breakdown(ctx, config, store.borrowed_ids)
+    return {"context_tokens": tokens, "is_estimate": True, "summary_breakdown": breakdown}, threshold
+
+
+def _offline_summary_breakdown(ctx, config, borrowed: set) -> list:
+    """summary_breakdown for a session without a live runner: the same module
+    function the SessionAgent uses, over this session's own segments
+    (borrowed ids come from the store's last list_messages, as the live path
+    reads them)."""
+    import json
+
+    from cagent import BaseAgent, Context
+
+    from app.adapters.cagent_agent import summary_breakdown
+
+    segments = [seg for seg in BaseAgent.compression_segments(ctx)
+                if not any(ctx.messages[i]["id"] in borrowed
+                           for i in range(seg["start"], seg["end"] + 1))]
+
+    def kind_of(seg):
+        if not seg["range_summary"]:
+            return None
+        return ((ctx.messages[seg["start"]].get("metadata") or {}).get("summary_kind")
+                or "default")
+
+    def count(contents):
+        if not contents:
+            return 0
+        messages = [Context.summary_message(text) for text in contents]
+        encoded = json.dumps({"messages": messages, "tools": []}, ensure_ascii=False)
+        return (len(encoded.encode("utf-8")) + 2) // 3
+
+    return summary_breakdown(
+        segments, kind_of, lambda seg: ctx.messages[seg["start"]]["content"], count,
+        config.get("summary_tiers"), config.get("summary_token_threshold"))
 
 
 @router.get("/{session_id}/failed-joins")

@@ -1001,8 +1001,9 @@ class CAgentAdapter(BaseAgentAdapter):
         has not been saved yet gets a synthesized result instead of failing
         projection (a running turn or WAITING_CONFIRM must not 500 here).
 
-        Returns {"context_tokens": int, "is_estimate": bool}; the caller
-        adds compression_token_threshold. Raises ValueError when the history
+        Returns {"context_tokens": int, "is_estimate": bool,
+        "summary_breakdown": [...]}; the caller adds
+        compression_token_threshold. Raises ValueError when the history
         cannot be projected at all (e.g. a missing compression boundary).
         """
         from cagent import BaseAgent, Context
@@ -1019,7 +1020,8 @@ class CAgentAdapter(BaseAgentAdapter):
         messages = ctx.model_messages()
         tools = agent_cls.tool_definitions(ctx)
         tokens = await BaseAgent.count_context_tokens(messages, tools, None)
-        return {"context_tokens": tokens, "is_estimate": True}
+        return {"context_tokens": tokens, "is_estimate": True,
+                "summary_breakdown": agent_cls.summary_breakdown(ctx)}
 
     @property
     def compression_token_threshold(self) -> int | None:

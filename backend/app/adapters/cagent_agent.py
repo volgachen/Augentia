@@ -217,6 +217,92 @@ def _last_kind(kind) -> str | None:
     return kind
 
 
+def _kind_list(kind) -> list[str]:
+    """A tier's kind as a list of kinds (a string is one kind)."""
+    if isinstance(kind, (list, tuple, set)):
+        return [k for k in kind]
+    return [kind]
+
+
+def _kind_rank(tiers: list) -> dict:
+    """How high each kind sits: 0 for a kind only ever an input (the lowest
+    tier), and the index of the last tier that writes it, plus one, for a kind
+    some tier merges into. hourly -> daily -> archive gives hourly 0, daily 1,
+    archive 2."""
+    rank: dict[str, int] = {}
+    for index, tier in enumerate(tiers):
+        for kind in _kind_list(tier.get("kind")):
+            rank.setdefault(kind, 0)
+        into = tier.get("into") or _last_kind(tier.get("kind"))
+        if isinstance(into, str) and into:
+            rank[into] = max(rank.get(into, 0), index + 1)
+    return rank
+
+
+def summary_breakdown(segments, kind_of, content_of, count, tiers, token_threshold):
+    """Per-tier progress toward the next merge, for the Overview panel.
+
+    `segments` are this session's own compression_segments (borrowed rows
+    excluded), `kind_of` / `content_of` read a segment's summary kind and
+    text, `count` is the token counter used for merging.
+
+    Only the run of consecutive summaries at the end of the history counts:
+    uncompressed turns after it are ignored, and scanning stops at the first
+    ordinary turn, so older summaries separated by one are not counted.
+
+    For a tier, scanning from the newest summary backwards:
+      - a summary whose kind the tier selects counts;
+      - a summary of a LOWER kind (one an earlier tier merges into a kind this
+        tier selects) is skipped: it will become a summary this tier counts
+        once the earlier tier has run;
+      - anything else (a higher or equal kind, or a kind no tier produces)
+        blocks: scanning stops there.
+    So [D1, D2, H1, H2] with hourly->daily and daily->archive reports
+    count=2 for daily->archive (H1, H2 skipped), while [D1, ARCHIVE1, D2]
+    reports count=1 (ARCHIVE1 blocks).
+
+    Returns one entry per configured tier, even when nothing matches; with
+    only summary_token_threshold configured, a single entry whose kind and
+    into are null and which counts every kind; [] when neither is set.
+    """
+    tail = list(segments)
+    while tail and not tail[-1]["range_summary"]:
+        tail = tail[:-1]
+    if tiers:
+        plans = [(tier.get("kind"), tier.get("into") or _last_kind(tier.get("kind")),
+                  tier.get("token_threshold")) for tier in tiers]
+        rank = _kind_rank(tiers)
+    elif token_threshold is not None:
+        plans = [(None, None, token_threshold)]
+        rank = {}
+    else:
+        return []
+    result = []
+    for kind, into, threshold in plans:
+        inputs = _kind_list(kind) if kind is not None else None
+        lowest = min((rank.get(k, 0) for k in inputs), default=0) if inputs else 0
+        matched = []
+        for seg in reversed(tail):
+            if not seg["range_summary"]:
+                break
+            actual = kind_of(seg)
+            if inputs is None or actual in inputs:
+                matched.append(seg)
+            elif rank.get(actual, 0) < lowest:
+                continue
+            else:
+                break
+        matched.reverse()
+        result.append({
+            "kind": kind,
+            "into": into,
+            "count": len(matched),
+            "tokens": count([content_of(seg) for seg in matched]),
+            "token_threshold": threshold,
+        })
+    return result
+
+
 def make_agent_class(
     adapter,
     *,
@@ -486,6 +572,26 @@ def make_agent_class(
                     break
                 run.append(seg)
             return list(reversed(run))
+
+        @classmethod
+        def summary_breakdown(cls, ctx):
+            """Per-tier progress toward the next merge (see the module-level
+            summary_breakdown). Counts tokens exactly as merge_summaries does:
+            one count_context_tokens call per summary row."""
+            import json
+
+            def count(contents):
+                if not contents:
+                    return 0
+                messages = [Context.summary_message(text) for text in contents]
+                encoded = json.dumps({"messages": messages, "tools": []}, ensure_ascii=False)
+                return (len(encoded.encode("utf-8")) + 2) // 3
+
+            return summary_breakdown(
+                cls._own_segments(ctx),
+                lambda seg: cls._summary_kind_of(ctx, seg),
+                lambda seg: ctx.messages[seg["start"]]["content"],
+                count, cls.SUMMARY_TIERS, cls.SUMMARY_TOKEN_THRESHOLD)
 
         @classmethod
         async def merge_summaries(cls, store, ctx, model, *, count_tokens=None, instruction=None):
