@@ -19,8 +19,7 @@ class TaskCreateTool(BaseTool):
         "Use this proactively for: complex multi-step tasks (3+ steps), work the "
         "user provided as a list, or whenever tracking progress is useful. A new "
         "task starts with status 'pending'. After creating tasks, use "
-        "task_update to set dependencies (add_blocked_by) or mark progress "
-        "(in_progress / completed)."
+        "task_update to mark progress (in_progress / completed)."
     )
 
     def parameters_schema(self) -> dict:
@@ -38,13 +37,6 @@ class TaskCreateTool(BaseTool):
                     "type": "string",
                     "description": "What needs to be done.",
                 },
-                "active_form": {
-                    "type": "string",
-                    "description": (
-                        "Present-continuous form shown while the task is "
-                        "in_progress (e.g. 'Fixing authentication bug')."
-                    ),
-                },
                 "metadata": {
                     "type": "object",
                     "description": "Arbitrary metadata to attach to the task.",
@@ -59,7 +51,6 @@ class TaskCreateTool(BaseTool):
         self,
         subject: str,
         description: str,
-        active_form: str | None = None,
         metadata: dict | None = None,
     ) -> str:
         db = get_db()
@@ -68,7 +59,6 @@ class TaskCreateTool(BaseTool):
             list_id,
             subject,
             description,
-            active_form=active_form,
             metadata=metadata,
         )
         logger.info("task_create list=%s id=%s subject=%s", list_id, task.id, subject)

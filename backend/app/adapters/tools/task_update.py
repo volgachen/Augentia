@@ -14,14 +14,12 @@ class TaskUpdateTool(BaseTool):
     name = "task_update"
     requires_approval = False
     description = (
-        "Update a task: change its status, edit fields, set dependencies, assign "
-        "an owner, or delete it.\n\n"
+        "Update a task: change its status, edit its subject or description, "
+        "merge metadata, or delete it.\n\n"
         "Status workflow: pending -> in_progress -> completed. Mark a task "
         "in_progress BEFORE starting work and completed only when fully done "
         "(don't mark completed if tests fail or work is partial). Use "
-        "status='deleted' to permanently remove a task. Use add_blocked_by to "
-        "declare that this task must wait for others, or add_blocks for the "
-        "reverse — both sides of the dependency are wired automatically."
+        "status='deleted' to permanently remove a task."
     )
 
     def parameters_schema(self) -> dict:
@@ -40,28 +38,10 @@ class TaskUpdateTool(BaseTool):
                     "type": "string",
                     "description": "New description.",
                 },
-                "active_form": {
-                    "type": "string",
-                    "description": "New present-continuous form for the spinner.",
-                },
                 "status": {
                     "type": "string",
                     "description": "New status for the task.",
                     "enum": ["pending", "in_progress", "completed", "deleted"],
-                },
-                "owner": {
-                    "type": "string",
-                    "description": "Assign the task to an owner (e.g. an agent name).",
-                },
-                "add_blocks": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Task ids that cannot start until this one completes.",
-                },
-                "add_blocked_by": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Task ids that must complete before this one can start.",
                 },
                 "metadata": {
                     "type": "object",
@@ -81,11 +61,7 @@ class TaskUpdateTool(BaseTool):
         task_id: str,
         subject: str | None = None,
         description: str | None = None,
-        active_form: str | None = None,
         status: str | None = None,
-        owner: str | None = None,
-        add_blocks: list[str] | None = None,
-        add_blocked_by: list[str] | None = None,
         metadata: dict | None = None,
     ) -> str:
         db = get_db()
@@ -108,23 +84,13 @@ class TaskUpdateTool(BaseTool):
                     "pending, in_progress, completed, deleted."
                 )
 
-        # owner is only forwarded when supplied, so the DB sentinel leaves it
-        # unchanged otherwise (a bare None here means 'not provided').
-        kwargs: dict = {}
-        if owner is not None:
-            kwargs["owner"] = owner
-
         task = await db.update_task(
             list_id,
             task_id,
             subject=subject,
             description=description,
-            active_form=active_form,
             status=status_enum,
             metadata=metadata,
-            add_blocks=add_blocks,
-            add_blocked_by=add_blocked_by,
-            **kwargs,
         )
         if task is None:
             return f"Error: Task #{task_id} not found."
@@ -133,11 +99,7 @@ class TaskUpdateTool(BaseTool):
             f for f, v in (
                 ("subject", subject),
                 ("description", description),
-                ("active_form", active_form),
                 ("status", status),
-                ("owner", owner),
-                ("add_blocks", add_blocks),
-                ("add_blocked_by", add_blocked_by),
                 ("metadata", metadata),
             ) if v is not None
         ]
