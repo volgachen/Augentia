@@ -41,6 +41,7 @@ from app.adapters.model_params import (
     DEFAULT_API_FORMAT, resolve_model_params, validate_api_format,
 )
 from app.adapters.openai_client import get_shared_client
+from app.models.domain import MessageRole
 from app.adapters.tools.base import (  # noqa: F401 — BaseTool for type hints
     IMAGE_OMITTED_MARKER, BaseTool, ToolOutput,
 )
@@ -441,9 +442,17 @@ class CAgentAdapter(BaseAgentAdapter):
         self._pending_metadata: dict | None = None
         self._pending_confirms: dict[str, tuple[asyncio.Future, str]] = {}
         self._events: asyncio.Queue | None = None
+        # Console messages accepted for delivery before the next model step
+        # (SessionRunner.inject); drained by the agent class's pre_run_step.
+        self._injections: list[dict] = []
+        # >0 while a summarizer call runs (compressing()); injections wait.
+        self._compressing = 0
         # Broadcasts a STATUS event outside a turn (manual compression); set
         # by the SessionRunner that owns this adapter.
         self.on_status = None
+        # Called with (client_id, content) for each injected message the
+        # turn saved; set by the runner, which stops counting it as pending.
+        self.on_injection_delivered: "Callable[[str | None, str], None] | None" = None
         # A manual compression's upper bound (see compress(until=...)); read
         # by the agent class's select_compression_range.
         self._turn_task: asyncio.Task | None = None
@@ -775,6 +784,102 @@ class CAgentAdapter(BaseAgentAdapter):
                 self._pending_confirms[call_id] = (future, supplementary_msg)
                 future.set_result(approved)
 
+    # ---- mid-turn injection (console messages to a running turn) ----
+
+    def can_inject(self) -> bool:
+        """Whether the running turn can still take a message before its next
+        model step: a turn is running, it is not ending (no stop set, not at
+        its last step), and it is not waiting for a person or compressing.
+        The checks read the turn task and the stored status only; the agent
+        class re-checks ctx when it drains (see SessionAgent.pre_run_step).
+        """
+        turn_task = self._turn_task
+        if turn_task is None or turn_task.done() or self._store is None:
+            return False
+        if self._compressing or self._pending_confirms:
+            return False
+        return True
+
+    async def inject(self, content: str, images: list[dict] | None = None,
+                     client_id: str | None = None) -> None:
+        """Hold a console message for the running turn's next model step.
+
+        Raises ValueError when the turn cannot take it; the runner then
+        queues it as a normal turn instead. Nothing is saved here: the
+        message becomes history only when the turn delivers it, or when the
+        turn is stopped (runner.persist_injections).
+        """
+        if not self.can_inject():
+            raise ValueError("the running turn cannot take a message now")
+        self._injections.append({"content": content, "images": list(images) if images else None,
+                                 "client_id": client_id})
+
+    def release_injections(self) -> list[dict]:
+        """Hand the held injections back to the runner (it will save them)."""
+        items, self._injections = self._injections, []
+        return items
+
+    async def save_injected(self, content: str, images: list[dict] | None = None,
+                            client_id: str | None = None) -> None:
+        """Save one injected message as a user row now and show it to clients.
+
+        Called by the runner for messages a stopped turn never delivered.
+        Nothing reaches a model: the row is plain history for the next turn.
+        """
+        if self._store is None:
+            raise RuntimeError("the adapter has no store")
+        saved = await self._save_injection(content, images)
+        await self._emit_outside_turn(StreamEventType.USER, content, images=images,
+                                      message_id=saved["id"], client_id=client_id)
+
+    async def _save_injection(self, content: str, images: list[dict] | None) -> dict:
+        metadata = {"images": list(images)} if images else None
+        row = await self._db.add_message(self.session_id, MessageRole.USER, content,
+                                         metadata=metadata)
+        return AugentiaStore._user_record(row)
+
+    async def _emit_outside_turn(self, event_type: StreamEventType, data, *,
+                                 images=None, message_id=None, client_id=None) -> None:
+        """Send an event straight to the session's subscribers.
+
+        Unlike _emit this never goes through the turn's event queue: that
+        queue is drained by the turn's own stream(), which stops as soon as
+        the turn is cancelled, so an event put there while a stop is in
+        progress would be lost. on_status is the runner's broadcast channel
+        (set by the runner that owns this adapter).
+        """
+        event = StreamEvent(type=event_type, data=data, images=images, message_id=message_id,
+                            client_id=client_id)
+        if self.on_status is not None:
+            self.on_status(event)
+
+    async def deliver_injections(self, ctx) -> list[dict]:
+        """Drain every held injection into ctx as saved user rows (pre_run_step).
+
+        Each message is saved on its own with its real id, appended to
+        ctx.messages so the model sees it on this step, and announced to
+        clients with its id and client_id. Returns what was delivered (the
+        runner is told per message through on_injection_delivered); held
+        items that could not be saved are kept for the next turn.
+        """
+        items, self._injections = self._injections, []
+        if not items or self._store is None:
+            self._injections = items if self._store is None else []
+            return []
+        delivered: list[dict] = []
+        for item in items:
+            try:
+                record = await self._save_injection(item["content"], item.get("images"))
+            except Exception:
+                logger.exception("could not save injected message session=%s", self.session_id)
+                self._injections.append(item)
+                continue
+            ctx.add_messages([record])
+            await self._emit(StreamEventType.USER, item["content"], images=item.get("images"),
+                             message_id=record["id"], client_id=item.get("client_id"))
+            delivered.append(item)
+        return delivered
+
     async def reload_config(self, config: dict) -> None:
         self._config = config or {}
         self._approval_overrides = dict(self._config.get("tool_approvals") or {})
@@ -844,6 +949,7 @@ class CAgentAdapter(BaseAgentAdapter):
         db = self._db
         session_id = self.session_id
         prior = None
+        self._compressing += 1
         if db is not None and session_id:
             try:
                 prior = (await db.get_session(session_id)).status
@@ -854,6 +960,7 @@ class CAgentAdapter(BaseAgentAdapter):
         try:
             yield
         finally:
+            self._compressing -= 1
             if prior is not None:
                 try:
                     await db.update_session_status(session_id, prior)
@@ -1322,7 +1429,7 @@ class CAgentAdapter(BaseAgentAdapter):
 
     async def _emit(
         self, event_type: StreamEventType, data, images: list[dict] | None = None,
-        message_id: str | None = None,
+        message_id: str | None = None, client_id: str | None = None,
     ) -> None:
         if not isinstance(data, str):
             data = json.dumps(data, ensure_ascii=False)
@@ -1330,4 +1437,5 @@ class CAgentAdapter(BaseAgentAdapter):
         # keeps a long turn from outrunning the runner's event relay.
         await self._events.put(StreamEvent(
             type=event_type, data=data, images=images, message_id=message_id,
+            client_id=client_id,
         ))

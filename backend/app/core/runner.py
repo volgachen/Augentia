@@ -21,6 +21,10 @@ class _InboxItem:
     # Validated image references for this turn ([{"ref", "detail"?}]); routers
     # check vision support before anything reaches the inbox.
     images: list[dict] | None = None
+    # The console client's id for this message (POST /messages "client_id"),
+    # echoed on the delivery receipt and on the USER frame so the client can
+    # match what it sent to what was saved.
+    client_id: str | None = None
     # Validated per-turn settings (max_steps, step_reminder_at, ...).
     turn_overrides: dict | None = None
     # Extra metadata for the turn's user row (e.g. plugin_label from a plugin).
@@ -56,6 +60,11 @@ class SessionRunner:
         self._adapter = adapter
         self._db = db
         self._inbox: asyncio.Queue[_InboxItem] = asyncio.Queue()
+        # Console messages accepted for mid-turn delivery (runner.inject). The
+        # adapter drains them at the start of its next model step; whatever it
+        # could not deliver before the turn ended is moved back to the inbox
+        # (see _requeue_injections), so an accepted message is never lost.
+        self._injections: list[_InboxItem] = []
         self._subscribers: set[asyncio.Queue[StreamEvent | None]] = set()
         self._task: asyncio.Task | None = None
         self._turn_task: asyncio.Task | None = None
@@ -73,6 +82,8 @@ class SessionRunner:
         # during a manual compression) go to this session's subscribers.
         if hasattr(adapter, "on_status"):
             adapter.on_status = self._broadcast
+        if hasattr(adapter, "on_injection_delivered"):
+            adapter.on_injection_delivered = self._injection_saved
 
     async def start(self) -> None:
         if self._task is not None:
@@ -110,11 +121,97 @@ class SessionRunner:
         images: list[dict] | None = None,
         turn_overrides: dict | None = None,
         metadata: dict | None = None,
+        client_id: str | None = None,
     ) -> None:
         await self._inbox.put(_InboxItem(
             content=content, from_session_id=from_session_id, images=images or None,
             turn_overrides=turn_overrides or None, metadata=metadata or None,
+            client_id=client_id,
         ))
+
+    async def inject(
+        self,
+        content: str,
+        images: list[dict] | None = None,
+        client_id: str | None = None,
+    ) -> bool:
+        """Accept a console message for delivery before the running turn's next
+        model step. False when the turn cannot take it (not running, ending,
+        waiting for a person, compressing): the caller then submits it as a
+        normal queued turn instead. Nothing is accepted unless the adapter
+        has taken it, and what it takes is re-queued if the turn ends first.
+        """
+        turn_task = self._turn_task
+        if turn_task is None or turn_task.done():
+            return False
+        item = _InboxItem(content=content, images=images or None, client_id=client_id)
+        self._injections.append(item)
+        try:
+            await self._adapter.inject(item.content, images=item.images, client_id=item.client_id)
+        except Exception:
+            self._injections.remove(item)
+            logger.exception("mid-turn injection refused session=%s", self._session_id)
+            return False
+        return True
+
+    @property
+    def pending_injections(self) -> int:
+        """Console messages accepted for this turn but not yet saved by it."""
+        return len(self._injections)
+
+    @property
+    def queued_turns(self) -> int:
+        """User turns waiting behind the running one, plus injections the
+        turn did not deliver and that will run first."""
+        waiting = sum(1 for item in list(self._inbox._queue)  # noqa: SLF001 — asyncio.Queue's deque
+                      if item.job is None and item.compress_result is None)
+        return waiting + len(self._injections)
+
+    def _injection_saved(self, client_id: str | None, content: str) -> None:
+        """The adapter saved an injected message: it is no longer pending."""
+        for item in list(self._injections):
+            if item.client_id == client_id and item.content == content:
+                self._injections.remove(item)
+                return
+
+    def _requeue_injections(self) -> int:
+        """Put injections the ended turn did not deliver back at the front of
+        the inbox, in order, so they run as the next turns before anything
+        that was queued behind them. Returns how many."""
+        # The adapter may still hold copies it never drained (the turn ended
+        # before its next pre_run_step); those are the same messages as the
+        # runner's list, so drop them or the next turn would deliver them twice.
+        self._adapter.release_injections()
+        items, self._injections = self._injections, []
+        kept: list[_InboxItem] = []
+        while not self._inbox.empty():
+            try:
+                kept.append(self._inbox.get_nowait())
+            except asyncio.QueueEmpty:  # pragma: no cover — raced with the loop
+                break
+        for item in items + kept:
+            self._inbox.put_nowait(item)
+        return len(items)
+
+    async def persist_injections(self) -> int:
+        """Save injections the adapter still holds as user rows now, before a
+        stop discards the turn. Used by interrupt(): the messages were
+        accepted, so they become part of the history (the turn_end of the
+        cancelled turn is written after this, by the cancellation itself).
+        Returns how many were saved. One that could not be saved stays
+        pending, so the next turn still delivers it."""
+        items = self._adapter.release_injections()
+        saved = 0
+        for item in items:
+            try:
+                await self._adapter.save_injected(item["content"], images=item.get("images"),
+                                                  client_id=item.get("client_id"))
+            except Exception:
+                logger.exception("could not save injected message session=%s", self._session_id)
+                continue
+            self._injection_saved(item.get("client_id"), item["content"])
+            saved += 1
+        return saved
 
     async def run_between_turns(self, job: "Callable[[], Awaitable[object]]") -> object:
         """Queue `job` behind any pending turns and await its result.
@@ -200,6 +297,17 @@ class SessionRunner:
         for item in kept:
             self._inbox.put_nowait(item)
 
+        # Injections the running turn accepted but had not delivered yet are
+        # not "queued turns": the console was told they were taken. Save them
+        # as history before the turn is cancelled, so the cancelled turn's
+        # turn_end follows them and nothing the user typed is lost. (Without
+        # a running turn nothing can be held, but persist anyway: it is a
+        # no-op then, and keeps "accepted means saved" unconditional.)
+        try:
+            await self.persist_injections()
+        except Exception:
+            logger.exception("could not persist injections before interrupt session=%s",
+                             self._session_id)
         await self.cancel_turn()
         # A status left at RUNNING (or blocked on a confirm) with nothing
         # actually running is a lie the caller would read as "still working",
@@ -371,6 +479,10 @@ class SessionRunner:
                     logger.exception("failed to mark session ERROR session=%s", self._session_id)
             finally:
                 self._turn_task = None
+                # What the turn did not deliver runs next, before the turns
+                # queued behind it (see _requeue_injections).
+                if self._requeue_injections():
+                    self._broadcast(StreamEvent(type=StreamEventType.STATUS, data="session_changed"))
                 self._after_turn()
 
     def _after_turn(self) -> None:
@@ -429,7 +541,19 @@ class SessionRunner:
         if from_plugin:
             send_kwargs["source"] = item.from_session_id
         await self._adapter.send(delivered, **send_kwargs)
+        # The adapter's own USER frame for this turn's input carries the saved
+        # row id but not the console client_id (it does not know it). Tag the
+        # first such frame so a console can match what it sent to the saved
+        # row, whether the message was queued outright or re-queued after the
+        # turn that first took it ended. Later USER frames (injections the
+        # turn delivers) carry their own client_ids and are left alone, as is
+        # the approval note's frame, which has no message_id.
+        own_user_tagged = item.client_id is None
         async for event in self._adapter.stream():
+            if (not own_user_tagged and event.type == StreamEventType.USER
+                    and event.message_id is not None and event.client_id is None):
+                event = event.model_copy(update={"client_id": item.client_id})
+                own_user_tagged = True
             should_broadcast = True
             # Reflect a pending confirm in the session status so the
             # dashboard shows "waiting for approval"; flip back to RUNNING

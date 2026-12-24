@@ -139,6 +139,10 @@ class Session(BaseModel):
     # Not stored: branches dispatched from this session whose turn failed and
     # nobody has acknowledged yet (join_outcome == "failed").
     failed_joins: int = 0
+    # Not stored: user turns waiting behind the running one, including
+    # console messages the running turn accepted for its next step (they run
+    # first). Filled from the live runner by the API; 0 = nothing is pending.
+    queued_turns: int = 0
     # Per-session add-ons to the AgentTemplate's base system_prompt. Persisted so
     # a session rehydrated after a backend restart sees the exact same effective
     # prompt it was launched with. The router applies them at adapter.start()
