@@ -338,6 +338,7 @@ class BashTool(BaseTool):
                 },
             },
             "required": ["command"],
+            "additionalProperties": False,
         }
 
     async def execute(
