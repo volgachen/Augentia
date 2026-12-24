@@ -1,0 +1,89 @@
+{
+  "id": "scheduler",
+  "name": "Scheduler",
+  "version": "0.1.0",
+  "api_version": 1,
+  "description": "Send a message to a session at set times: recurring (cron) or once. Configured on the Plugins page; a status card shows what is active and what fired last.",
+  "author": "augentia",
+  "entry": "plugin:SchedulerPlugin",
+  "config": {
+    "global": {
+      "type": "object",
+      "properties": {
+        "timezone": {
+          "type": "string",
+          "title": "Timezone",
+          "description": "IANA timezone used to read the clock, e.g. Asia/Shanghai or Europe/Berlin. Leave empty for the backend machine's local timezone. An unknown name is accepted when saving and then shown as an error on the status card; no schedule runs until it is fixed.",
+          "default": "",
+          "examples": ["Asia/Shanghai"]
+        },
+        "schedules": {
+          "type": "array",
+          "title": "Schedules",
+          "description": "One object per schedule. Fields: id (optional, unique key used to remember what already fired), name (optional label), enabled (default true), session_id (target session), message (text to send), and exactly one of cron (5 fields: minute hour day-of-month month day-of-week; supports * */n a-b a,b,c mon-fri) or once_at (YYYY-MM-DD HH:MM, or an ISO datetime ending in Z / +08:00 for an explicit offset). When both day-of-month and day-of-week are restricted, either may match. Example: [{\"id\": \"standup\", \"name\": \"Morning brief\", \"session_id\": \"<session id>\", \"message\": \"Summarize today's plan.\", \"cron\": \"0 9 * * mon-fri\"}, {\"name\": \"one-off\", \"session_id\": \"<session id>\", \"message\": \"Report done.\", \"once_at\": \"2026-12-31 17:30\"}]",
+          "default": [],
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "title": "Id",
+                "description": "Stable key of this schedule. Used to remember which minutes already fired, so do not reuse it for a different schedule."
+              },
+              "name": {
+                "type": "string",
+                "title": "Name",
+                "description": "Label shown on the status card and in logs."
+              },
+              "enabled": {
+                "type": "boolean",
+                "title": "Enabled",
+                "description": "Switch this schedule off without deleting it.",
+                "default": true
+              },
+              "session_id": {
+                "type": "string",
+                "title": "Session",
+                "description": "Id of the session that receives the message.",
+                "x-widget": "session",
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "title": "Message",
+                "description": "Text sent to the session when the time is hit.",
+                "x-widget": "textarea",
+                "minLength": 1
+              },
+              "cron": {
+                "type": "string",
+                "title": "Cron",
+                "description": "Five fields, minute hour day-of-month month day-of-week. Examples: \"*/15 * * * *\" (every 15 min), \"0 9 * * mon-fri\" (weekdays at 9:00), \"0 0 1 * *\" (first of the month)."
+              },
+              "once_at": {
+                "type": "string",
+                "title": "Once at",
+                "description": "A single moment, e.g. \"2026-12-31 17:30\" in the timezone above, or \"2026-12-31T17:30:00+08:00\" with its own offset. Fires once; the entry is kept afterwards."
+              }
+            },
+            "additionalProperties": false,
+            "required": ["session_id", "message"],
+            "oneOf": [
+              {"required": ["cron"], "not": {"required": ["once_at"]}},
+              {"required": ["once_at"], "not": {"required": ["cron"]}}
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "session": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "session": {
+    "default_enabled": false
+  }
+}
