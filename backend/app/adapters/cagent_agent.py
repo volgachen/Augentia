@@ -418,6 +418,30 @@ def make_agent_class(
             return await adapter.gate_tool_call(store, ctx, tool_call)
 
         @classmethod
+        async def pre_run_step(cls, store, ctx):
+            # Console messages accepted mid-turn (SessionRunner.inject) are
+            # delivered here, all at once, as saved user rows the model sees
+            # on this step. Only while the turn can still use them: not
+            # ending (stop set), not at the last step (should_continue would
+            # end the turn right after this, before any model call), not
+            # interrupted. Otherwise they stay held; the runner moves them to
+            # the next turn when this one ends. ctx.pending_messages (the
+            # pipeline and approval notes) is untouched: CAgent's own
+            # pre_run_step still pops exactly one of those, as before.
+            if (not ctx.stop_flag and not cls._at_last_step(ctx)
+                    and await store.get_status(ctx.session_id) != "INTERRUPTED"):
+                delivered = await adapter.deliver_injections(ctx)
+                for item in delivered:
+                    if adapter.on_injection_delivered is not None:
+                        adapter.on_injection_delivered(item.get("client_id"), item["content"])
+            await super().pre_run_step(store, ctx)
+
+        @staticmethod
+        def _at_last_step(ctx) -> bool:
+            """True on the step that may be the turn's last (MAX_STEPS)."""
+            return ctx.max_steps is not None and ctx.step_index + 1 >= ctx.max_steps
+
+        @classmethod
         async def call_summarizer(cls, model, ctx, messages, instruction):
             # Every compression (turn, threshold, manual) asks the summarizer
             # here; the session reports COMPRESSING for that time.
