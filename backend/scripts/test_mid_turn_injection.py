@@ -29,6 +29,7 @@ Run from backend/:  python scripts/test_mid_turn_injection.py
 """
 import asyncio
 import json
+from contextlib import asynccontextmanager
 import os
 import sys
 
@@ -208,6 +209,27 @@ def settled(runner) -> bool:
     return runner._turn_task is None and runner._inbox.empty()
 
 
+@asynccontextmanager
+async def collecting_user_frames(runner):
+    """Subscribe to the runner for the duration of the block; yields a list
+    that receives every USER frame broadcast meanwhile."""
+    frames: list = []
+    async with runner.subscribe() as events:
+        async def pump() -> None:
+            async for ev in events:
+                if ev.type == "user":
+                    frames.append(ev)
+        task = asyncio.ensure_future(pump())
+        try:
+            yield frames
+        finally:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+
+
 # ------------------------------------------------------------ runner layer
 
 
@@ -308,12 +330,14 @@ async def test_plain_completion_moves_to_next_turn():
     session, runner = await make_session(db, registry, "i-plain", model, max_steps=1)
     registry.register(session.id, runner)
     await runner.start()
-    await runner.submit("first")
-    await wait_until(lambda: runner._turn_task is not None)
-    await asyncio.sleep(0.05)
-    check(await runner.inject("too late for this turn"), "accepted while the turn is running")
-    held.set()
-    await wait_until(lambda: settled(runner))
+    async with collecting_user_frames(runner) as seen_user:
+        await runner.submit("first")
+        await wait_until(lambda: runner._turn_task is not None)
+        await asyncio.sleep(0.05)
+        check(await runner.inject("too late for this turn", client_id="late-1"),
+              "accepted while the turn is running")
+        held.set()
+        await wait_until(lambda: settled(runner))
     rows = user_rows(await db.get_messages(session.id))
     contents = [m.content for m in rows]
     check("too late for this turn" in contents, f"the message is in the history: {contents}")
@@ -324,6 +348,15 @@ async def test_plain_completion_moves_to_next_turn():
           "the second turn's model call saw it")
     check((await db.get_session(session.id)).status == SessionStatus.WAITING_USER,
           "the session is idle afterwards")
+    late_frame = next((e for e in seen_user
+                       if e.type == "user" and e.data == "too late for this turn"), None)
+    check(late_frame is not None and late_frame.client_id == "late-1"
+          and bool(late_frame.message_id),
+          f"the re-queued turn's USER frame carries the client_id and the saved id: "
+          f"{late_frame and (late_frame.client_id, late_frame.message_id)}")
+    first_frame = next((e for e in seen_user if e.type == "user" and e.data == "first"), None)
+    check(first_frame is not None and first_frame.client_id is None,
+          "a turn submitted without client_id keeps its USER frame untagged")
     await runner.stop()
 
 
@@ -449,6 +482,7 @@ async def test_http_modes():
 
     db, registry = get_db(), get_registry()
     model = Scripted(TOOL_CALL, {"content": "final"})
+    queued_user: list = []
     session, runner = await make_session(db, registry, "h-modes", model)
     registry.register(session.id, runner)
     await runner.start()
@@ -466,16 +500,22 @@ async def test_http_modes():
                               json={"content": "from session", "from_session_id": "other"})
         check(r.json()["status"] == "queued", f"a cross-session message is always queued: {r.text}")
         r = await client.post(f"/api/v1/sessions/{session.id}/messages",
-                              json={"content": "forced queue", "mode": "queue"})
-        check(r.json()["status"] == "queued", f"mode=queue is queued: {r.text}")
+                              json={"content": "forced queue", "mode": "queue", "client_id": "q-1"})
+        check(r.json()["status"] == "queued" and r.json()["client_id"] == "q-1",
+              f"mode=queue is queued and echoes client_id: {r.text}")
         r = await client.post(f"/api/v1/sessions/{session.id}/messages",
                               json={"content": "explicit inject", "mode": "inject", "client_id": "c-inj"})
         check(r.json()["status"] == "injected", f"mode=inject is injected while possible: {r.text}")
         g = await client.get(f"/api/v1/sessions/{session.id}")
         check(g.status_code == 200 and g.json().get("queued_turns", 0) >= 1,
               f"GET /sessions/{{id}} reports queued_turns: {g.json().get('queued_turns')}")
-    slow.gate.set()
-    await wait_until(lambda: settled(runner))
+    async with collecting_user_frames(runner) as queued_user:
+        slow.gate.set()
+        await wait_until(lambda: settled(runner))
+    tagged = next((e for e in queued_user if e.type == "user" and e.data == "forced queue"), None)
+    check(tagged is not None and tagged.client_id == "q-1" and bool(tagged.message_id),
+          f"the queued turn's USER frame carries its client_id: "
+          f"{tagged and (tagged.client_id, tagged.message_id)}")
     await runner.stop()
 
 

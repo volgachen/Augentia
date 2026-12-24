@@ -541,7 +541,19 @@ class SessionRunner:
         if from_plugin:
             send_kwargs["source"] = item.from_session_id
         await self._adapter.send(delivered, **send_kwargs)
+        # The adapter's own USER frame for this turn's input carries the saved
+        # row id but not the console client_id (it does not know it). Tag the
+        # first such frame so a console can match what it sent to the saved
+        # row, whether the message was queued outright or re-queued after the
+        # turn that first took it ended. Later USER frames (injections the
+        # turn delivers) carry their own client_ids and are left alone, as is
+        # the approval note's frame, which has no message_id.
+        own_user_tagged = item.client_id is None
         async for event in self._adapter.stream():
+            if (not own_user_tagged and event.type == StreamEventType.USER
+                    and event.message_id is not None and event.client_id is None):
+                event = event.model_copy(update={"client_id": item.client_id})
+                own_user_tagged = True
             should_broadcast = True
             # Reflect a pending confirm in the session status so the
             # dashboard shows "waiting for approval"; flip back to RUNNING
