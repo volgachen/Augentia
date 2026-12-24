@@ -62,6 +62,9 @@ export default function LiveConsole() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
   const [focusedItemIndex, setFocusedItemIndex] = useState<number | null>(null);
+  // Drawer for the status sidebar on a narrow screen; from lg up the
+  // sidebar is a permanent column and this stays unused.
+  const [panelOpen, setPanelOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<"overview" | "permissions" | "config" | "plugins" | "systemPrompt">("overview");
   const [showToolCalls, setShowToolCalls] = useState(true);
   const [showToolResults, setShowToolResults] = useState(true);
@@ -525,31 +528,42 @@ export default function LiveConsole() {
     }
   };
 
+  // True where Enter must insert a newline instead of sending: a coarse
+  // pointer (touch) or a narrow screen. Read once per render from the
+  // media queries, so a desktop keeps Enter-to-send.
+  const enterInsertsNewline =
+    typeof window !== "undefined" &&
+    (window.matchMedia("(pointer: coarse)").matches ||
+      window.matchMedia("(max-width: 767px)").matches);
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
+    // A phone's on-screen keyboard sends Enter as a plain keypress and
+    // there is no Shift to ask for a newline — so there Enter only breaks
+    // the line, and the message goes out with the Send button. With a real
+    // keyboard (and a wide enough screen) Enter still sends.
+    if (e.key !== "Enter" || e.shiftKey || enterInsertsNewline) return;
+    e.preventDefault();
+    handleSend();
   };
 
   return (
     <CompressedLoaderContext.Provider value={loadCompressed}>
     <MessageFocusContext.Provider value={focus}>
-    <div className="relative flex flex-col h-full p-4 gap-3">
+    <div className="relative flex flex-col h-full p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:p-4 gap-2 md:gap-3">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         <div className="min-w-0">
           {/* m-0: index.css gives every h1 a 32px vertical margin. */}
-          <h1 className="m-0 flex items-center gap-2 text-lg font-semibold text-white">
+          <h1 className="m-0 flex min-w-0 items-center gap-2 text-base font-semibold text-white md:text-lg">
             <span
               className={`inline-block h-2 w-2 shrink-0 rounded-full ${
                 socketLive ? "bg-green-400" : "bg-gray-600"
               }`}
               title={socketLive ? "Active：已连接后端事件流" : "已断开：收不到新消息了，刷新页面重连"}
             />
-            {session.title ?? "Live Console"}
+            <span className="min-w-0 truncate">{session.title ?? "Live Console"}</span>
           </h1>
-          <p className="text-xs text-gray-500 font-mono select-all" title="会话 id">
+          <p className="truncate text-xs text-gray-500 font-mono select-all" title="会话 id">
             {session.id}
           </p>
           {session.branched_from_session_id && (
@@ -577,8 +591,17 @@ export default function LiveConsole() {
           <WorkingDirEditor session={session} />
           <ModelEditor session={session} />
         </div>
-        <div className="flex flex-col items-end gap-1">
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-col items-start gap-1 sm:items-end">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Drawer toggle: below lg the status sidebar is hidden. */}
+          <button
+            type="button"
+            data-testid="panel-toggle"
+            onClick={() => setPanelOpen(true)}
+            className="rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium text-gray-300 hover:bg-gray-700 lg:hidden"
+          >
+            面板
+          </button>
           <ShareButton sessionId={session.id} />
           {generating ? (
             <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200">
@@ -879,9 +902,43 @@ export default function LiveConsole() {
           )}
         </div>
 
-        {/* Status sidebar (hidden on narrow screens) */}
-        <aside className="hidden lg:flex w-80 shrink-0 flex-col min-h-0 bg-gray-900 rounded-xl border border-gray-700">
-          <div className="shrink-0 flex gap-1 border-b border-gray-800 p-2">
+        {/* Backdrop for the drawer; a wide screen never shows it. */}
+        {panelOpen && (
+          <div
+            data-testid="panel-backdrop"
+            onClick={() => setPanelOpen(false)}
+            className="fixed inset-0 z-40 bg-black/50 lg:hidden"
+          />
+        )}
+
+        {/* Status sidebar: a permanent column from lg up, a drawer below it.
+            The contents (tabs, Overview, Config…) are untouched. */}
+        <aside
+          data-testid="console-sidebar"
+          className={`
+            w-80 max-w-[90vw] shrink-0 flex-col min-h-0 bg-gray-900 border-gray-700
+            ${panelOpen
+              ? "fixed inset-y-0 right-0 z-50 flex border-l shadow-2xl"
+              : "hidden lg:flex lg:rounded-xl lg:border"
+            }`}
+        >
+          {/* Drawer-only close button; lg keeps the always-visible column. */}
+          <div className="flex shrink-0 items-center justify-between border-b border-gray-800 px-2 py-1.5 lg:hidden">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+              面板
+            </span>
+            <button
+              type="button"
+              data-testid="panel-close"
+              aria-label="关闭面板"
+              onClick={() => setPanelOpen(false)}
+              className="rounded px-2 py-1 text-xs text-gray-400 hover:bg-gray-800 hover:text-gray-200"
+            >
+              ✕
+            </button>
+          </div>
+          {/* The tab row scrolls rather than widening the drawer. */}
+          <div className="shrink-0 flex gap-1 overflow-x-auto border-b border-gray-800 p-2">
             {[
               ["overview", "Overview"],
               ["permissions", "Permissions"],
@@ -1002,7 +1059,7 @@ export default function LiveConsole() {
 
       {/* Pending tool confirmations */}
       {entry.pendingConfirms.length > 0 && (
-        <div className="pointer-events-none absolute inset-x-4 bottom-24 z-30 flex flex-col items-stretch gap-2 lg:right-[21.75rem]">
+        <div className="pointer-events-none absolute inset-x-2 bottom-24 z-30 flex flex-col items-stretch gap-2 sm:inset-x-4 lg:right-[21.75rem]">
           {entry.pendingConfirms.map((pc) => (
             <ToolConfirmPanel
               key={pc.call_id}
@@ -1059,9 +1116,13 @@ export default function LiveConsole() {
                   ? "派发模式：消息通过 POST /messages 发来，每条在新分支里处理；这里不能直接输入"
                   : dispatching
                     ? `并行分支还在处理（还有 ${pendingJoins} 个结果没拼回来），全部拼回后才能发消息`
-                : canAttachImages
-                  ? "Send a message… (Enter to send, Shift+Enter for newline; paste or drop images)"
-                  : "Send a message… (Enter to send, Shift+Enter for newline)"
+                : enterInsertsNewline
+                  // On a phone Enter only breaks the line, whatever the agent
+                  // accepts — saying "回车发送" there would be wrong.
+                  ? "输入消息…（回车换行，点 Send 发送）"
+                  : canAttachImages
+                    ? "输入消息…（回车发送，Shift+回车换行；可粘贴或拖入图片）"
+                    : "Send a message… (Enter to send, Shift+Enter for newline)"
             }
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -1083,7 +1144,8 @@ export default function LiveConsole() {
               onClick={handleSend}
               disabled={(!input.trim() && readyImages.length === 0) || attachments.uploading || dispatching}
               title={attachments.uploading ? "Waiting for images to finish uploading" : undefined}
-              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-sm font-medium transition-colors self-end"
+              // Taller on a phone so it is a comfortable tap target.
+              className="min-h-[44px] px-5 py-2.5 md:min-h-0 md:px-4 md:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-sm font-medium transition-colors self-end"
             >
               Send
             </button>

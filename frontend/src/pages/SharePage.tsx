@@ -139,7 +139,7 @@ export default function SharePage() {
     <CompressedLoaderContext.Provider value={loadCompressed}>
     <MessageFocusContext.Provider value={focus}>
       <div className="min-h-screen bg-gray-950 text-gray-100">
-        <div className="mx-auto flex max-w-5xl flex-col gap-3 p-4">
+        <div className="mx-auto flex w-full max-w-5xl min-w-0 flex-col gap-3 p-3 sm:p-4">
           <header className="flex flex-wrap items-end justify-between gap-2 border-b border-gray-800 pb-3">
             <div>
               <h1 className="text-lg font-semibold text-white">{session.title ?? "Shared session"}</h1>
@@ -191,7 +191,7 @@ export default function SharePage() {
               {location.note}
             </p>
           )}
-          <main className="flex flex-col gap-1 rounded-xl border border-gray-700 bg-gray-900 p-4 pl-6">
+          <main className="flex min-w-0 flex-col gap-1 rounded-xl border border-gray-700 bg-gray-900 p-3 pl-4 sm:p-4 sm:pl-6">
             {items.length === 0 && <p className="font-mono text-sm text-gray-600">（暂无消息）</p>}
             {items.map((item, i) => (
               <div key={isToolCallView(item) ? item.callId : itemMessageId(item) ?? i}>
