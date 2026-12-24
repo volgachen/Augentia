@@ -916,7 +916,7 @@ export default function LiveConsole() {
         <aside
           data-testid="console-sidebar"
           className={`
-            w-80 shrink-0 flex-col min-h-0 bg-gray-900 border-gray-700
+            w-80 max-w-[90vw] shrink-0 flex-col min-h-0 bg-gray-900 border-gray-700
             ${panelOpen
               ? "fixed inset-y-0 right-0 z-50 flex border-l shadow-2xl"
               : "hidden lg:flex lg:rounded-xl lg:border"
@@ -937,7 +937,8 @@ export default function LiveConsole() {
               ✕
             </button>
           </div>
-          <div className="shrink-0 flex gap-1 border-b border-gray-800 p-2">
+          {/* The tab row scrolls rather than widening the drawer. */}
+          <div className="shrink-0 flex gap-1 overflow-x-auto border-b border-gray-800 p-2">
             {[
               ["overview", "Overview"],
               ["permissions", "Permissions"],
@@ -1115,10 +1116,12 @@ export default function LiveConsole() {
                   ? "派发模式：消息通过 POST /messages 发来，每条在新分支里处理；这里不能直接输入"
                   : dispatching
                     ? `并行分支还在处理（还有 ${pendingJoins} 个结果没拼回来），全部拼回后才能发消息`
-                : canAttachImages
-                  ? "输入消息…（回车发送，Shift+回车换行；可粘贴或拖入图片）"
-                  : enterInsertsNewline
-                    ? "输入消息…（回车换行，点 Send 发送）"
+                : enterInsertsNewline
+                  // On a phone Enter only breaks the line, whatever the agent
+                  // accepts — saying "回车发送" there would be wrong.
+                  ? "输入消息…（回车换行，点 Send 发送）"
+                  : canAttachImages
+                    ? "输入消息…（回车发送，Shift+回车换行；可粘贴或拖入图片）"
                     : "Send a message… (Enter to send, Shift+Enter for newline)"
             }
             value={input}

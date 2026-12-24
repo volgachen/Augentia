@@ -122,7 +122,10 @@ const WIDTH_CLASS = "w-[272px]";
  * /console/:id and highlight the session currently being viewed. Parents can
  * be folded, and a click on the fold toggle never navigates.
  */
-export default function LeftSessionSidebar() {
+// `openRequest` is bumped by the shell (the phone's top-bar button) to ask
+// for the panel; the panel keeps its own open state, so hover, the pin and
+// the auto-hide timer are untouched.
+export default function LeftSessionSidebar({ openRequest = 0 }: { openRequest?: number }) {
   const sessions = useStore((s) => s.sessions);
   const reparentSession = useStore((s) => s.reparentSession);
   const upsertToast = useToastStore((s) => s.upsertToast);
@@ -130,6 +133,7 @@ export default function LeftSessionSidebar() {
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const isNarrow = useIsNarrow();
+  const seenRequest = useRef(openRequest);
   const [pinned, setPinned] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   // The session being dragged, and the row / zone it would drop on.
@@ -154,6 +158,15 @@ export default function LeftSessionSidebar() {
     clearHide();
     setOpen(true);
   };
+
+  // The shell (the phone's top-bar button) asks for the panel by bumping
+  // openRequest; the first render carries the initial value and is ignored.
+  useEffect(() => {
+    if (openRequest === seenRequest.current) return;
+    seenRequest.current = openRequest;
+    clearHide();
+    setOpen(true);
+  }, [openRequest]);
   const hideLater = () => {
     // A drag fires mouseleave on its own (the pointer is "grabbed"),
     // which would collapse the panel mid-drag. Stay open until drop.
@@ -438,8 +451,8 @@ export default function LeftSessionSidebar() {
           behind keeps its full width. */}
       <div
         data-testid="left-sidebar-strip"
-        // On a phone the strip is a tap target, so it is wider than the
-        // 12px hover sliver a mouse needs.
+        // 12px on a phone too: the top-bar button is the real tap target
+        // there, since an edge strip collides with the system back gesture.
         className="fixed inset-y-0 left-0 w-3 cursor-pointer"
         aria-hidden={open}
         onClick={() => setOpen(true)}

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useStore } from "./store/sessions";
 import { useAuthStore } from "./store/auth";
@@ -34,6 +34,8 @@ export default function App() {
   // The backend-settings dialog lives in AuthGuard so the checking screen,
   // the login page and this shell share one instance.
   const onOpenSettings = useOpenSettings();
+  // Bumped by the phone's top-bar button to ask LeftSessionSidebar to open.
+  const [sidebarRequests, setSidebarRequests] = useState(0);
 
   useEffect(() => {
     setActiveSession(currentSessionId ?? null);
@@ -59,6 +61,17 @@ export default function App() {
       <nav
         className="shrink-0 border-b border-gray-800 px-3 py-2 md:px-6 md:py-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 md:gap-6"
       >
+        {/* Phone only: a 12px edge strip is a poor tap target and collides
+            with the system back gesture, so the list opens from here. */}
+        <button
+          type="button"
+          data-testid="mobile-sessions-btn"
+          aria-label="打开会话列表"
+          onClick={() => setSidebarRequests((n) => n + 1)}
+          className="shrink-0 rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium text-gray-300 hover:bg-gray-700 md:hidden"
+        >
+          ☰ 会话
+        </button>
         <button
           type="button"
           onClick={onOpenSettings}
@@ -115,7 +128,7 @@ export default function App() {
         <Outlet />
       </main>
       {/* Overlay session switcher; collapsed by default, so it takes no width. */}
-      <LeftSessionSidebar />
+      <LeftSessionSidebar openRequest={sidebarRequests} />
       <ToastCenter />
     </div>
   );
