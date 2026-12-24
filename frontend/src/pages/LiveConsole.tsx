@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams, useNavigate, useSearchParams } from "react-router-dom";
+import { useParams, useNavigate, useSearchParams, useOutletContext } from "react-router-dom";
 import { messageToEvent, useStore } from "../store/sessions";
 import { CompressedLoaderContext } from "../components/console/compressedLoader";
 import { MessageFocusContext, type MessageFocus } from "../components/console/messageFocus";
@@ -34,6 +34,9 @@ import { statusLabel, statusTitle } from "../components/statusLabel";
 
 export default function LiveConsole() {
   const { sessionId } = useParams<{ sessionId: string }>();
+  // The shell hands down a way to open the session switcher: on a phone this
+  // page hides the nav bar that used to carry that button (see App.tsx).
+  const { openSessions } = useOutletContext<{ openSessions: () => void }>();
   // ?m=<message id>: scroll to that message once it is loaded (the "branched
   // from" link of a branch points at its divergence point this way).
   const [searchParams] = useSearchParams();
@@ -550,9 +553,23 @@ export default function LiveConsole() {
     <CompressedLoaderContext.Provider value={loadCompressed}>
     <MessageFocusContext.Provider value={focus}>
     <div className="relative flex flex-col h-full p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:p-4 gap-2 md:gap-3">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
-        <div className="min-w-0">
+      {/* Header. Below md it collapses to one row — ☰, title, status — and
+          everything else stays mounted but hidden, so the state behind the
+          hidden controls (showToolCalls, autoScroll, the dispatch mode…) and
+          the whole layout from md up are untouched. */}
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 max-md:flex-nowrap max-md:items-center max-md:gap-2">
+        {/* Phone only: the nav bar that carries the same button on the other
+            pages is hidden on a phone console (see App.tsx). */}
+        <button
+          type="button"
+          data-testid="console-sessions-btn"
+          aria-label="打开会话列表"
+          onClick={openSessions}
+          className="shrink-0 rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium leading-none text-gray-300 hover:bg-gray-700 md:hidden"
+        >
+          ☰
+        </button>
+        <div className="min-w-0 max-md:flex-1">
           {/* m-0: index.css gives every h1 a 32px vertical margin. */}
           <h1 className="m-0 flex min-w-0 items-center gap-2 text-base font-semibold text-white md:text-lg">
             <span
@@ -563,7 +580,7 @@ export default function LiveConsole() {
             />
             <span className="min-w-0 truncate">{session.title ?? "Live Console"}</span>
           </h1>
-          <p className="truncate text-xs text-gray-500 font-mono select-all" title="会话 id">
+          <p className="truncate text-xs text-gray-500 font-mono select-all max-md:hidden" title="会话 id">
             {session.id}
           </p>
           {session.branched_from_session_id && (
@@ -574,7 +591,7 @@ export default function LiveConsole() {
                 const m = session.branched_from_message_id;
                 navigate(`/console/${src}${m ? `?m=${encodeURIComponent(m)}` : ""}`);
               }}
-              className="mt-0.5 flex items-center gap-1 text-xs text-sky-400/80 hover:text-sky-300"
+              className="mt-0.5 flex items-center gap-1 text-xs text-sky-400/80 hover:text-sky-300 max-md:hidden"
               title="打开原会话并定位到分叉的那条消息"
             >
               <BranchIcon className="h-3 w-3" />
@@ -582,34 +599,41 @@ export default function LiveConsole() {
             </button>
           )}
           {jumpKey && jumpMissing && (
-            <p className="mt-0.5 text-xs text-amber-400/80">
+            <p className="mt-0.5 text-xs text-amber-400/80 max-md:hidden">
               要定位的消息不在这个会话的记录里（可能已被重写丢弃，或者不存在）
             </p>
           )}
         </div>
-        <div className="text-left">
+        <div className="text-left max-md:hidden">
           <WorkingDirEditor session={session} />
           <ModelEditor session={session} />
         </div>
-        <div className="flex min-w-0 flex-col items-start gap-1 sm:items-end">
+        {/* shrink-0 on a phone: the status pill stays whole while the title
+            beside it truncates. */}
+        <div className="flex min-w-0 flex-col items-start gap-1 sm:items-end max-md:shrink-0">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Drawer toggle: below lg the status sidebar is hidden. */}
+          {/* Drawer toggle: below lg the status sidebar is hidden. A phone
+              console has no room for it; from md up nothing changes. */}
           <button
             type="button"
             data-testid="panel-toggle"
             onClick={() => setPanelOpen(true)}
-            className="rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium text-gray-300 hover:bg-gray-700 lg:hidden"
+            className="rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium text-gray-300 hover:bg-gray-700 lg:hidden max-md:hidden"
           >
             面板
           </button>
-          <ShareButton sessionId={session.id} />
+          {/* The wrapper is display:contents from md up, so the button is
+              still a direct flex item there and the row lays out as before. */}
+          <span className="contents max-md:hidden">
+            <ShareButton sessionId={session.id} />
+          </span>
           {generating ? (
-            <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200">
+            <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200 max-md:hidden">
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-indigo-300 animate-pulse" />
               {compressingNow ? "compressing…" : "generating…"}
             </span>
           ) : (
-            <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-gray-800 text-gray-400">
+            <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-gray-800 text-gray-400 max-md:hidden">
               idle
             </span>
           )}
@@ -637,7 +661,9 @@ export default function LiveConsole() {
             {statusLabel(session)}
             {session.status !== "DISPATCHING" && pendingJoins > 0 && ` · ${pendingJoins}`}
           </span>
-          <FailedJoinsBadge session={session} />
+          <span className="contents max-md:hidden">
+            <FailedJoinsBadge session={session} />
+          </span>
           <button
             type="button"
             onClick={() => {
@@ -650,7 +676,7 @@ export default function LiveConsole() {
               );
             }}
             disabled={!dispatchMode && generating}
-            className={`px-2 py-0.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-40 ${
+            className={`px-2 py-0.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-40 max-md:hidden ${
               dispatchMode
                 ? "border-sky-600 bg-sky-900/60 text-sky-200 hover:bg-sky-800"
                 : "border-gray-700 text-gray-400 hover:border-sky-700 hover:text-sky-300"
@@ -665,11 +691,11 @@ export default function LiveConsole() {
           </button>
         </div>
         {modeError?.scope === session.id && (
-          <p className="text-xs text-red-400 break-all">{modeError.text}</p>
+          <p className="text-xs text-red-400 break-all max-md:hidden">{modeError.text}</p>
         )}
         {/* Two columns of toggles: tool display on the left; deleted
             messages with auto-scroll below it on the right. */}
-        <div className="flex items-start gap-4">
+        <div className="flex items-start gap-4 max-md:hidden">
           <div className="flex flex-col items-start gap-1">
             <label className="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer select-none">
               <input
@@ -732,9 +758,10 @@ export default function LiveConsole() {
         >
           {/* Pinned to the top while scrolling: the multi-select toggle on the
               left, the keyboard hint on the right. The row itself lets clicks
-              through to the messages under it; only its two pills take them. */}
+              through to the messages under it; only its two pills take them.
+              A phone has neither the space nor the keyboard for it. */}
           {consoleItems.length > 0 && (
-            <div className="pointer-events-none sticky top-0 z-10 flex items-start justify-between gap-2">
+            <div className="pointer-events-none sticky top-0 z-10 flex items-start justify-between gap-2 max-md:hidden">
               <button
                 type="button"
                 onClick={() => (selecting ? exitSelecting() : setSelecting(true))}
