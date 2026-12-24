@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams, useNavigate, useSearchParams } from "react-router-dom";
+import { useParams, useNavigate, useSearchParams, useOutletContext } from "react-router-dom";
 import { messageToEvent, useStore } from "../store/sessions";
 import { CompressedLoaderContext } from "../components/console/compressedLoader";
 import { MessageFocusContext, type MessageFocus } from "../components/console/messageFocus";
@@ -34,6 +34,9 @@ import { statusLabel, statusTitle } from "../components/statusLabel";
 
 export default function LiveConsole() {
   const { sessionId } = useParams<{ sessionId: string }>();
+  // The shell hands down a way to open the session switcher: on a phone this
+  // page hides the nav bar that used to carry that button (see App.tsx).
+  const { openSessions } = useOutletContext<{ openSessions: () => void }>();
   // ?m=<message id>: scroll to that message once it is loaded (the "branched
   // from" link of a branch points at its divergence point this way).
   const [searchParams] = useSearchParams();
@@ -262,9 +265,18 @@ export default function LiveConsole() {
   const branchSourceId = session.branched_from_session_id ?? "";
   const branchSourceTitle =
     sessions[branchSourceId]?.session.title?.trim() || `${branchSourceId.slice(0, 8)}…`;
-  // Busy: a turn runs or the summarizer does (COMPRESSING); both block input.
+  // Busy: a turn runs or the summarizer does (COMPRESSING). A running turn no
+  // longer blocks the composer — a message sent while it runs is handed to it
+  // for its next step when possible, else queued as the next turn — but it
+  // still blocks the history tools (delete, rewrite, compress).
   const compressingNow = session.status === "COMPRESSING";
   const generating = session.status === "RUNNING" || compressingNow;
+  // The composer is closed only for what cannot take a message at all.
+  const composerBlocked = compressingNow || session.status === "DISPATCHING";
+  // A turn is running right now, so Stop has something to stop. Kept apart
+  // from `generating`: a queued turn keeps the session busy-looking without a
+  // turn of its own to cancel.
+  const turnRunning = session.status === "RUNNING";
   // Dispatch mode: messages (POST /messages) run in new branches whose
   // results are joined back; the session runs no turns of its own, so typing
   // here and rewrite are off (compression stays on: it summarizes the joined
@@ -273,6 +285,13 @@ export default function LiveConsole() {
   const dispatchMode = !!session.dispatch_mode;
   const pendingJoins = session.pending_joins ?? 0;
   const dispatching = dispatchMode || pendingJoins > 0;
+  // What the composer may do right now. Everything it cannot do is one of
+  // these; a running turn is not among them.
+  const composerDisabled = composerBlocked || dispatching;
+  // Messages sent from here that have not become rows yet, and the backend's
+  // last word on one of them.
+  const pendingSends = entry.pendingSends;
+  const sendNotice = entry.sendNotice;
   const consoleItems = buildConsoleItems(events);
   // In a branch: where its own messages start (after the borrowed ones);
   // -1 when it has none borrowed. Equal to the length when it has none yet.
@@ -363,8 +382,13 @@ export default function LiveConsole() {
 
   const handleSend = () => {
     const msg = input.trim();
-    if ((!msg && readyImages.length === 0) || !sessionId || generating || dispatching || attachments.uploading) return;
-    sendMessage(sessionId, msg, readyImages);
+    if ((!msg && readyImages.length === 0) || !sessionId || composerDisabled || attachments.uploading) return;
+    // Only clear the composer once the message really went out: with a dead
+    // socket nothing was sent, and the text is all the user has left.
+    if (!sendMessage(sessionId, msg, readyImages)) {
+      setAttachHint({ scope: sessionId, text: "还没连上后端，消息没有发出去——刷新页面重连，或先在设置里检查后端地址。" });
+      return;
+    }
     setInput("");
     attachments.clear();
     setAttachHint(null);
@@ -550,9 +574,23 @@ export default function LiveConsole() {
     <CompressedLoaderContext.Provider value={loadCompressed}>
     <MessageFocusContext.Provider value={focus}>
     <div className="relative flex flex-col h-full p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:p-4 gap-2 md:gap-3">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
-        <div className="min-w-0">
+      {/* Header. Below md it collapses to one row — ☰, title, status — and
+          everything else stays mounted but hidden, so the state behind the
+          hidden controls (showToolCalls, autoScroll, the dispatch mode…) and
+          the whole layout from md up are untouched. */}
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 max-md:flex-nowrap max-md:items-center max-md:gap-2">
+        {/* Phone only: the nav bar that carries the same button on the other
+            pages is hidden on a phone console (see App.tsx). */}
+        <button
+          type="button"
+          data-testid="console-sessions-btn"
+          aria-label="打开会话列表"
+          onClick={openSessions}
+          className="shrink-0 rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium leading-none text-gray-300 hover:bg-gray-700 md:hidden"
+        >
+          ☰
+        </button>
+        <div className="min-w-0 max-md:flex-1">
           {/* m-0: index.css gives every h1 a 32px vertical margin. */}
           <h1 className="m-0 flex min-w-0 items-center gap-2 text-base font-semibold text-white md:text-lg">
             <span
@@ -563,7 +601,7 @@ export default function LiveConsole() {
             />
             <span className="min-w-0 truncate">{session.title ?? "Live Console"}</span>
           </h1>
-          <p className="truncate text-xs text-gray-500 font-mono select-all" title="会话 id">
+          <p className="truncate text-xs text-gray-500 font-mono select-all max-md:hidden" title="会话 id">
             {session.id}
           </p>
           {session.branched_from_session_id && (
@@ -574,7 +612,7 @@ export default function LiveConsole() {
                 const m = session.branched_from_message_id;
                 navigate(`/console/${src}${m ? `?m=${encodeURIComponent(m)}` : ""}`);
               }}
-              className="mt-0.5 flex items-center gap-1 text-xs text-sky-400/80 hover:text-sky-300"
+              className="mt-0.5 flex items-center gap-1 text-xs text-sky-400/80 hover:text-sky-300 max-md:hidden"
               title="打开原会话并定位到分叉的那条消息"
             >
               <BranchIcon className="h-3 w-3" />
@@ -582,34 +620,41 @@ export default function LiveConsole() {
             </button>
           )}
           {jumpKey && jumpMissing && (
-            <p className="mt-0.5 text-xs text-amber-400/80">
+            <p className="mt-0.5 text-xs text-amber-400/80 max-md:hidden">
               要定位的消息不在这个会话的记录里（可能已被重写丢弃，或者不存在）
             </p>
           )}
         </div>
-        <div className="text-left">
+        <div className="text-left max-md:hidden">
           <WorkingDirEditor session={session} />
           <ModelEditor session={session} />
         </div>
-        <div className="flex min-w-0 flex-col items-start gap-1 sm:items-end">
+        {/* shrink-0 on a phone: the status pill stays whole while the title
+            beside it truncates. */}
+        <div className="flex min-w-0 flex-col items-start gap-1 sm:items-end max-md:shrink-0">
         <div className="flex flex-wrap items-center gap-2">
-          {/* Drawer toggle: below lg the status sidebar is hidden. */}
+          {/* Drawer toggle: below lg the status sidebar is hidden. A phone
+              console has no room for it; from md up nothing changes. */}
           <button
             type="button"
             data-testid="panel-toggle"
             onClick={() => setPanelOpen(true)}
-            className="rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium text-gray-300 hover:bg-gray-700 lg:hidden"
+            className="rounded border border-gray-700 bg-gray-800 px-2 py-1 text-xs font-medium text-gray-300 hover:bg-gray-700 lg:hidden max-md:hidden"
           >
             面板
           </button>
-          <ShareButton sessionId={session.id} />
+          {/* The wrapper is display:contents from md up, so the button is
+              still a direct flex item there and the row lays out as before. */}
+          <span className="contents max-md:hidden">
+            <ShareButton sessionId={session.id} />
+          </span>
           {generating ? (
-            <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200">
+            <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200 max-md:hidden">
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-indigo-300 animate-pulse" />
               {compressingNow ? "compressing…" : "generating…"}
             </span>
           ) : (
-            <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-gray-800 text-gray-400">
+            <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-gray-800 text-gray-400 max-md:hidden">
               idle
             </span>
           )}
@@ -637,7 +682,9 @@ export default function LiveConsole() {
             {statusLabel(session)}
             {session.status !== "DISPATCHING" && pendingJoins > 0 && ` · ${pendingJoins}`}
           </span>
-          <FailedJoinsBadge session={session} />
+          <span className="contents max-md:hidden">
+            <FailedJoinsBadge session={session} />
+          </span>
           <button
             type="button"
             onClick={() => {
@@ -650,7 +697,7 @@ export default function LiveConsole() {
               );
             }}
             disabled={!dispatchMode && generating}
-            className={`px-2 py-0.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-40 ${
+            className={`px-2 py-0.5 rounded-full text-xs font-medium border transition-colors disabled:opacity-40 max-md:hidden ${
               dispatchMode
                 ? "border-sky-600 bg-sky-900/60 text-sky-200 hover:bg-sky-800"
                 : "border-gray-700 text-gray-400 hover:border-sky-700 hover:text-sky-300"
@@ -665,11 +712,11 @@ export default function LiveConsole() {
           </button>
         </div>
         {modeError?.scope === session.id && (
-          <p className="text-xs text-red-400 break-all">{modeError.text}</p>
+          <p className="text-xs text-red-400 break-all max-md:hidden">{modeError.text}</p>
         )}
         {/* Two columns of toggles: tool display on the left; deleted
             messages with auto-scroll below it on the right. */}
-        <div className="flex items-start gap-4">
+        <div className="flex items-start gap-4 max-md:hidden">
           <div className="flex flex-col items-start gap-1">
             <label className="flex items-center gap-1.5 text-xs text-gray-400 cursor-pointer select-none">
               <input
@@ -732,9 +779,10 @@ export default function LiveConsole() {
         >
           {/* Pinned to the top while scrolling: the multi-select toggle on the
               left, the keyboard hint on the right. The row itself lets clicks
-              through to the messages under it; only its two pills take them. */}
+              through to the messages under it; only its two pills take them.
+              A phone has neither the space nor the keyboard for it. */}
           {consoleItems.length > 0 && (
-            <div className="pointer-events-none sticky top-0 z-10 flex items-start justify-between gap-2">
+            <div className="pointer-events-none sticky top-0 z-10 flex items-start justify-between gap-2 max-md:hidden">
               <button
                 type="button"
                 onClick={() => (selecting ? exitSelecting() : setSelecting(true))}
@@ -843,6 +891,38 @@ export default function LiveConsole() {
             <div className="flex items-center gap-2 font-mono text-sm text-indigo-300">
               <span className="inline-block w-3.5 h-3.5 rounded-full border-2 border-indigo-400/40 border-t-indigo-300 animate-spin" />
               <span className="text-gray-500">generating…</span>
+            </div>
+          )}
+          {/* Messages sent from here that are not rows yet. Kept out of the
+              transcript on purpose: a history reload would drop or duplicate
+              them there. Each disappears when its own USER frame arrives. */}
+          {pendingSends.length > 0 && (
+            <div className="flex flex-col gap-1" data-testid="pending-sends">
+              {pendingSends.map((p) => (
+                <div
+                  key={p.clientId}
+                  data-testid="pending-send"
+                  data-status={p.status}
+                  className="flex min-w-0 items-center gap-2 rounded-lg border border-dashed border-indigo-800/70 bg-indigo-950/20 px-2 py-1"
+                >
+                  <span className="shrink-0 font-mono text-sm text-indigo-300">❯</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-sm text-indigo-200">
+                    {p.content || "（图片）"}
+                  </span>
+                  {!!p.images?.length && (
+                    <span className="shrink-0 text-[11px] text-indigo-300/80">
+                      图片 ×{p.images.length}
+                    </span>
+                  )}
+                  <span className="shrink-0 rounded bg-gray-900/80 px-1.5 py-0.5 text-[11px] text-gray-400">
+                    {p.status === "injected"
+                      ? "等待插入下一步"
+                      : p.status === "queued"
+                        ? "排在下一轮"
+                        : "发送中…"}
+                  </span>
+                </div>
+              ))}
             </div>
           )}
           <div ref={bottomRef} />
@@ -1080,7 +1160,14 @@ export default function LiveConsole() {
       {/* Input */}
       <div className="flex flex-col gap-2" onDragOver={handleDragOver} onDrop={handleDrop}>
         <AttachmentTray items={attachments.items} onRemove={attachments.remove} />
-        {hintText && <div className="text-xs text-amber-400">{hintText}</div>}
+        {/* The backend's last word on a message sent from here; it goes away
+            when that message's own row arrives. */}
+        {sendNotice && (
+          <div data-testid="send-notice" className="truncate text-xs text-indigo-300">
+            {sendNotice.status === "injected" ? "已插入当前轮的下一步" : "已排入下一轮"}
+          </div>
+        )}
+        {hintText && <div className="truncate text-xs text-amber-400">{hintText}</div>}
         <div className="flex gap-2">
           {canAttachImages && (
             <>
@@ -1098,7 +1185,7 @@ export default function LiveConsole() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={generating}
+                disabled={composerDisabled}
                 title="Attach images (you can also paste or drop them)"
                 className="px-3 py-2 rounded-lg bg-gray-800 border border-gray-600 hover:border-indigo-500 disabled:opacity-40 text-gray-300 text-sm self-end"
               >
@@ -1107,49 +1194,49 @@ export default function LiveConsole() {
             </>
           )}
           <textarea
+            data-testid="console-composer"
             className="flex-1 bg-gray-800 border border-gray-600 rounded-lg px-3 py-2 text-sm text-gray-200 placeholder-gray-500 resize-none focus:outline-none focus:border-indigo-500 disabled:opacity-50"
             rows={2}
-            placeholder={
-              generating
-                ? "Agent is generating… wait for it to finish"
-                : dispatchMode
-                  ? "派发模式：消息通过 POST /messages 发来，每条在新分支里处理；这里不能直接输入"
-                  : dispatching
-                    ? `并行分支还在处理（还有 ${pendingJoins} 个结果没拼回来），全部拼回后才能发消息`
-                : enterInsertsNewline
-                  // On a phone Enter only breaks the line, whatever the agent
-                  // accepts — saying "回车发送" there would be wrong.
-                  ? "输入消息…（回车换行，点 Send 发送）"
-                  : canAttachImages
-                    ? "输入消息…（回车发送，Shift+回车换行；可粘贴或拖入图片）"
-                    : "Send a message… (Enter to send, Shift+Enter for newline)"
-            }
+            placeholder={composerPlaceholder({
+              dispatchMode,
+              dispatching,
+              pendingJoins,
+              compressingNow,
+              waitingConfirm: session.status === "WAITING_CONFIRM",
+              turnRunning,
+              enterInsertsNewline,
+              canAttachImages,
+            })}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            disabled={generating || dispatching}
+            disabled={composerDisabled}
           />
-          {generating ? (
+          {/* Stop never replaces Send: while a turn runs you can still send,
+              and Stop only cancels the turn that is running right now. */}
+          {turnRunning && (
             <button
               type="button"
+              data-testid="console-stop"
               onClick={() => sessionId && cancelGeneration(sessionId)}
-              className="px-4 py-2 rounded-lg bg-red-700 hover:bg-red-600 text-white text-sm font-medium transition-colors self-end"
+              title="停止当前这一轮（已经排队或已插入的消息不受影响）"
+              className="min-h-[44px] shrink-0 px-3 py-2.5 md:min-h-0 md:py-2 rounded-lg border border-red-700/70 bg-red-950/40 hover:bg-red-900/50 text-red-200 text-sm font-medium transition-colors self-end"
             >
               Stop
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={handleSend}
-              disabled={(!input.trim() && readyImages.length === 0) || attachments.uploading || dispatching}
-              title={attachments.uploading ? "Waiting for images to finish uploading" : undefined}
-              // Taller on a phone so it is a comfortable tap target.
-              className="min-h-[44px] px-5 py-2.5 md:min-h-0 md:px-4 md:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-sm font-medium transition-colors self-end"
-            >
-              Send
-            </button>
           )}
+          <button
+            type="button"
+            data-testid="console-send"
+            onClick={handleSend}
+            disabled={(!input.trim() && readyImages.length === 0) || attachments.uploading || composerDisabled}
+            title={attachments.uploading ? "Waiting for images to finish uploading" : undefined}
+            // Taller on a phone so it is a comfortable tap target.
+            className="min-h-[44px] px-5 py-2.5 md:min-h-0 md:px-4 md:py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-sm font-medium transition-colors self-end"
+          >
+            Send
+          </button>
         </div>
       </div>
     </div>
@@ -1175,6 +1262,43 @@ function itemDeleted(item: ConsoleItem): boolean {
 
 function selectKey(item: ConsoleItem, index: number): string {
   return isToolCallView(item) ? `call:${item.callId}` : itemMessageId(item) ?? `i:${index}`;
+}
+
+// What the composer says it will do right now. The wording has to match the
+// keyboard: on a phone Enter only breaks the line and Send is the only way out.
+function composerPlaceholder(s: {
+  dispatchMode: boolean;
+  dispatching: boolean;
+  pendingJoins: number;
+  compressingNow: boolean;
+  waitingConfirm: boolean;
+  turnRunning: boolean;
+  enterInsertsNewline: boolean;
+  canAttachImages: boolean;
+}): string {
+  if (s.dispatchMode) {
+    return "派发模式：消息通过 POST /messages 发来，每条在新分支里处理；这里不能直接输入";
+  }
+  if (s.dispatching) {
+    return `并行分支还在处理（还有 ${s.pendingJoins} 个结果没拼回来），全部拼回后才能发消息`;
+  }
+  if (s.compressingNow) {
+    return "正在压缩历史… 压缩完才能发消息";
+  }
+  const keys = s.enterInsertsNewline ? "回车换行，点 Send 发送" : "回车发送，Shift+回车换行";
+  if (s.waitingConfirm) {
+    // The confirm card has its own note field, which reaches the turn before
+    // its next step; this composer stays the next turn.
+    return `正在等待工具确认：这里发的消息排在下一轮（要跟着这次确认走，用确认卡里的附言框）`;
+  }
+  if (s.turnRunning) {
+    return `运行中：发送会插入当前轮的下一步，来不及就排到下一轮（${keys}）`;
+  }
+  return s.canAttachImages
+    ? `输入消息…（${keys}；可粘贴或拖入图片）`
+    : s.enterInsertsNewline
+      ? `输入消息…（${keys}）`
+      : "Send a message… (Enter to send, Shift+Enter for newline)";
 }
 
 // The backend explains a refused span in English; say it in Chinese.

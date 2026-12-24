@@ -25,6 +25,9 @@ export type StreamEventType =
   | "error"
   | "done"
   | "user"
+  // Once per turn, just before "done": the turn's token footprint. Carries no
+  // transcript content, so the console drops it instead of rendering it.
+  | "usage"
   // Client-only: a compression_completed mark loaded from history.
   | "compression";
 
@@ -127,6 +130,10 @@ export interface Session {
   // Dispatched branches of this session that failed (kept out of its
   // context) and nobody acknowledged yet.
   failed_joins?: number;
+  // Not stored: user turns waiting behind the running one, including console
+  // messages the running turn accepted for its next step. 0 = nothing pending.
+  // Lets the console tell "idle" from "another turn follows this one".
+  queued_turns?: number;
   status: SessionStatus;
   created_at: string;
   updated_at: string;
@@ -265,6 +272,10 @@ export interface StreamEvent {
   // On "user" events: images attached to that turn; on "tool_result" events:
   // images the tool returned.
   images?: ImageRef[] | null;
+  // On "user" events for a console message: the client_id it was sent with,
+  // so the console can match the saved row to the pending send it shows.
+  // null on every other frame.
+  client_id?: string | null;
   // Client-only: set on history rows the user deleted, shown only when
   // "显示已删除消息" is on.
   deleted?: boolean;
