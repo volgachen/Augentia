@@ -80,7 +80,7 @@ export default function ActiveSessionsMenu({
         className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-gray-800 hover:bg-gray-700 text-xs font-medium text-gray-300 border border-gray-700"
       >
         <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-400" />
-        Active sessions
+        <span className="hidden md:inline">Active sessions</span>
         <span className="text-gray-500">{active.length}</span>
         {unreadAttention.length > 0 && (
           <span className="rounded-full bg-orange-700 px-1.5 py-0.5 text-[10px] text-white">
@@ -91,7 +91,7 @@ export default function ActiveSessionsMenu({
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full pt-1 w-72 z-[60]">
+        <div className="absolute right-0 top-full pt-1 w-72 max-w-[calc(100vw-1rem)] z-[60]">
           <div className="rounded-lg border border-gray-700 bg-gray-900 shadow-xl py-1">
           {active.length === 0 ? (
             <p className="px-3 py-2 text-xs text-gray-500">No active sessions.</p>
