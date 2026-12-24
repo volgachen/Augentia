@@ -13,7 +13,8 @@ without such a call (an approximation: Augentia drops CAgent's step_start),
 ``completed`` = the last mark row is a ``turn_end`` with stop_reason
 completed/step_limit inside a 10-second window, ``idle`` = everything else.
 The window is recomputed from the mark's ``created_at`` on every request, so
-it decays without a timer.
+it decays without a timer; ``currentTask`` is read from the newest user row,
+so an idle session keeps showing the task it last ran.
 """
 
 from __future__ import annotations
@@ -42,9 +43,6 @@ router = APIRouter(prefix="/world", tags=["world"])
 # A turn that ended with a turn_end mark (stop_reason completed / step_limit)
 # reports as "completed" for this long; computed from the mark's created_at.
 COMPLETED_WINDOW = timedelta(seconds=10)
-# Sessions whose latest activity is older than this cannot be inside the
-# window, so their messages are not read (get_own_messages has no limit).
-_TAIL_SLACK = timedelta(seconds=2)
 # currentTask is the newest user message, cut to this many characters.
 TASK_MAX_CHARS = 80
 
@@ -239,19 +237,22 @@ def _display_name(session: Session) -> str:
     return f"{session.agent_id}-{session.id[:8]}"
 
 
-def _needs_tail(session: Session, now: datetime) -> bool:
+def _needs_tail(session: Session) -> bool:
     """Whether the session's messages are worth reading this request.
 
-    Busy sessions need them (running vs thinking, currentTask); sessions that
-    may sit inside the completed window need them too. Everything else
-    answers from the session row alone - get_own_messages has no limit.
+    Busy sessions need them (running vs thinking, currentTask). Idle ones
+    (WAITING_USER / INITIALIZING) need them too: currentTask is the newest
+    user row, so it stays visible while the agent sits idle, and the completed
+    window is decided from the turn_end mark's created_at. A session with no
+    messages at all has neither, so it is answered from the row alone.
+    ERROR / DISPATCHING answer from the row alone: get_own_messages has no
+    limit, so statuses that need no tail stay cheap.
     """
     if session.status in (SessionStatus.RUNNING, SessionStatus.COMPRESSING,
                           SessionStatus.WAITING_CONFIRM):
         return True
     if session.status in (SessionStatus.WAITING_USER, SessionStatus.INITIALIZING):
-        latest = _latest_ts(session)
-        return latest is not None and now - latest < COMPLETED_WINDOW + _TAIL_SLACK
+        return session.last_message_at is not None
     return False
 
 
@@ -288,7 +289,7 @@ async def _agent_view(db: IAgentDatabase, registry: AdapterRegistry,
     runner = _runner_for(registry, session.id)
 
     tail: _Tail | None = None
-    if _needs_tail(session, now):
+    if _needs_tail(session):
         tail = _read_tail(await db.get_own_messages(session.id))
 
     world_status = _world_status(session, runner, tail, now)
