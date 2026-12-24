@@ -24,14 +24,25 @@ async def main() -> int:
     (tool,) = load_tools(["bash"])
     failures = 0
 
-    # 0. Schema — parameters_schema must forbid unknown properties, so the
-    # model cannot invent arguments that execute() silently ignores.
+    # 0. Schema — parameters_schema must forbid unknown properties, and
+    # max_output_length is an internal knob (tests pass it to execute()), not
+    # something the model should see or set.
     info("--- schema ---")
     schema = tool.parameters_schema()
     if schema.get("additionalProperties") is False:
         ok("schema: additionalProperties is False")
     else:
         fail(f"schema: additionalProperties should be False, got: {schema.get('additionalProperties')!r}")
+        failures += 1
+    if "max_output_length" not in schema["properties"]:
+        ok("schema: max_output_length not exposed to the model")
+    else:
+        fail(f"schema: max_output_length should not be in properties, got: {sorted(schema['properties'])}")
+        failures += 1
+    if "max_output_length" not in tool.description:
+        ok("schema: description does not mention max_output_length")
+    else:
+        fail("schema: description should not mention max_output_length")
         failures += 1
 
     # 1. Normal completion
