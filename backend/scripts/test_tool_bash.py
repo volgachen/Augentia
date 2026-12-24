@@ -24,6 +24,21 @@ async def main() -> int:
     (tool,) = load_tools(["bash"])
     failures = 0
 
+    # 0. Schema — max_output_length is an internal knob (tests pass it to
+    # execute()), not something the model should see or set.
+    info("--- schema ---")
+    properties = tool.parameters_schema()["properties"]
+    if "max_output_length" not in properties:
+        ok("schema: max_output_length not exposed to the model")
+    else:
+        fail(f"schema: max_output_length should not be in properties, got: {sorted(properties)}")
+        failures += 1
+    if "max_output_length" not in tool.description:
+        ok("schema: description does not mention max_output_length")
+    else:
+        fail("schema: description should not mention max_output_length")
+        failures += 1
+
     # 1. Normal completion
     info("--- normal completion ---")
     result = await tool.execute(command="echo hello from bash")

@@ -297,9 +297,9 @@ class BashTool(BaseTool):
     _bash_resolved: bool = False
     description = (
         "Run a shell command on the host and return its combined stdout/stderr. "
-        "Use timeout to bound runtime, max_output_length to cap returned text "
-        "(overflow is written to a log file), and run_in_background for "
-        "long-running commands that should not block."
+        "Use timeout to bound runtime and run_in_background for long-running "
+        "commands that should not block. Long output is truncated inline and "
+        "saved to a log file."
     )
 
     def parameters_schema(self) -> dict:
@@ -318,15 +318,6 @@ class BashTool(BaseTool):
                         "run_in_background is true."
                     ),
                     "default": _DEFAULT_TIMEOUT,
-                },
-                "max_output_length": {
-                    "type": "integer",
-                    "description": (
-                        "Max characters of output to return inline (default "
-                        f"{_DEFAULT_MAX_OUTPUT}). Longer output is saved to a log "
-                        "file and truncated in the result."
-                    ),
-                    "default": _DEFAULT_MAX_OUTPUT,
                 },
                 "run_in_background": {
                     "type": "boolean",
