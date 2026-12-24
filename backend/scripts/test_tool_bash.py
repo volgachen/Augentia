@@ -24,6 +24,16 @@ async def main() -> int:
     (tool,) = load_tools(["bash"])
     failures = 0
 
+    # 0. Schema — parameters_schema must forbid unknown properties, so the
+    # model cannot invent arguments that execute() silently ignores.
+    info("--- schema ---")
+    schema = tool.parameters_schema()
+    if schema.get("additionalProperties") is False:
+        ok("schema: additionalProperties is False")
+    else:
+        fail(f"schema: additionalProperties should be False, got: {schema.get('additionalProperties')!r}")
+        failures += 1
+
     # 1. Normal completion
     info("--- normal completion ---")
     result = await tool.execute(command="echo hello from bash")
