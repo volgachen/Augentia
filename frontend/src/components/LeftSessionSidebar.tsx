@@ -93,6 +93,24 @@ function shortTime(iso: string): string {
 }
 
 const AUTO_HIDE_MS = 250;
+
+// Phones have no hover, so the strip cannot open the panel there and the
+// auto-hide timer would never be cancelled by a pointer: the panel is
+// opened by a tap and closed by the backdrop, the close button or a tap on
+// a session.
+function useIsNarrow(): boolean {
+  const [narrow, setNarrow] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = () => setNarrow(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return narrow;
+}
 const WIDTH_CLASS = "w-[272px]";
 
 /**
@@ -104,13 +122,18 @@ const WIDTH_CLASS = "w-[272px]";
  * /console/:id and highlight the session currently being viewed. Parents can
  * be folded, and a click on the fold toggle never navigates.
  */
-export default function LeftSessionSidebar() {
+// `openRequest` is bumped by the shell (the phone's top-bar button) to ask
+// for the panel; the panel keeps its own open state, so hover, the pin and
+// the auto-hide timer are untouched.
+export default function LeftSessionSidebar({ openRequest = 0 }: { openRequest?: number }) {
   const sessions = useStore((s) => s.sessions);
   const reparentSession = useStore((s) => s.reparentSession);
   const upsertToast = useToastStore((s) => s.upsertToast);
   const navigate = useNavigate();
   const location = useLocation();
   const [open, setOpen] = useState(false);
+  const isNarrow = useIsNarrow();
+  const seenRequest = useRef(openRequest);
   const [pinned, setPinned] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   // The session being dragged, and the row / zone it would drop on.
@@ -135,10 +158,22 @@ export default function LeftSessionSidebar() {
     clearHide();
     setOpen(true);
   };
+
+  // The shell (the phone's top-bar button) asks for the panel by bumping
+  // openRequest; the first render carries the initial value and is ignored.
+  useEffect(() => {
+    if (openRequest === seenRequest.current) return;
+    seenRequest.current = openRequest;
+    clearHide();
+    setOpen(true);
+  }, [openRequest]);
   const hideLater = () => {
     // A drag fires mouseleave on its own (the pointer is "grabbed"),
     // which would collapse the panel mid-drag. Stay open until drop.
     if (pinned || draggingRef.current !== null) return;
+    // On a phone the panel is tap-driven: there is no pointer to leave
+    // with, and a stray mouseleave would close it under the finger.
+    if (isNarrow) return;
     clearHide();
     hideTimer.current = window.setTimeout(() => {
       hideTimer.current = null;
@@ -310,7 +345,9 @@ export default function LeftSessionSidebar() {
 
   const jump = (id: string) => {
     navigate(`/console/${id}`);
-    if (!pinned) setOpen(false);
+    // A tap on a session should leave the list behind, pinned or not:
+    // there is no room on a phone to keep it over the console.
+    if (isNarrow || !pinned) setOpen(false);
   };
 
   const renderNode = (node: Node): React.ReactNode => {
@@ -414,8 +451,11 @@ export default function LeftSessionSidebar() {
           behind keeps its full width. */}
       <div
         data-testid="left-sidebar-strip"
+        // 12px on a phone too: the top-bar button is the real tap target
+        // there, since an edge strip collides with the system back gesture.
         className="fixed inset-y-0 left-0 w-3 cursor-pointer"
         aria-hidden={open}
+        onClick={() => setOpen(true)}
       >
         <div className="absolute inset-y-0 left-0 w-[3px] bg-gray-700/40 transition-colors hover:bg-indigo-500/60" />
         <div
@@ -425,6 +465,15 @@ export default function LeftSessionSidebar() {
           ▸
         </div>
       </div>
+
+      {/* Backdrop: phone only, since a mouse user dismisses by leaving. */}
+      {open && isNarrow && (
+        <div
+          data-testid="left-sidebar-backdrop"
+          onClick={() => setOpen(false)}
+          className="fixed inset-0 z-40 bg-black/50"
+        />
+      )}
 
       <aside
         data-testid="left-sidebar"
@@ -439,6 +488,7 @@ export default function LeftSessionSidebar() {
           <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
             Sessions
           </span>
+          <div className="flex items-center gap-1">
           <button
             type="button"
             data-testid="pin-toggle"
@@ -453,6 +503,19 @@ export default function LeftSessionSidebar() {
           >
             📌
           </button>
+          {/* Phone only: a tap target, since there is no hover to leave. */}
+          {isNarrow && (
+            <button
+              type="button"
+              data-testid="left-sidebar-close"
+              aria-label="关闭会话列表"
+              onClick={() => setOpen(false)}
+              className="rounded px-1.5 py-0.5 text-xs leading-none text-gray-400 hover:bg-gray-800 hover:text-gray-200"
+            >
+              ✕
+            </button>
+          )}
+          </div>
         </div>
 
         {draggingId !== null && (
