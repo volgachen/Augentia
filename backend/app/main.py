@@ -16,7 +16,7 @@ from app.db.deps import get_db, init_db, close_db
 from app.adapters.registry import get_registry as get_session_registry
 from app.adapters.openai_client import close_shared_clients
 from app.plugins.host import get_plugin_host
-from app.routers import agents, attachments, auth, sessions, share, fs, plugins, tools, tasks
+from app.routers import agents, attachments, auth, sessions, share, fs, plugins, tools, tasks, world
 from app.static_host import mount_frontend
 
 
@@ -91,6 +91,7 @@ app.include_router(plugins.router, prefix="/api/v1")
 app.include_router(tools.router, prefix="/api/v1")
 app.include_router(tasks.router, prefix="/api/v1")
 app.include_router(attachments.router, prefix="/api/v1")
+app.include_router(world.router, prefix="/api/v1")
 
 
 @app.get("/health")
