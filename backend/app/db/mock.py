@@ -289,12 +289,14 @@ class MockMemoryDatabase(IAgentDatabase):
     async def get_own_messages(
         self, session_id: str, *, include_deleted: bool = False,
         before: datetime | None = None,
+        after: datetime | None = None,
     ) -> List[Message]:
         rows = sorted(self._messages.get(session_id, []), key=lambda m: (m.created_at, m.id))
         # Copies: callers (borrowed history) adjust the rows they get.
         return [m.model_copy(deep=True) for m in rows
                 if (include_deleted or m.deleted_at is None)
-                and (before is None or m.created_at < before)]
+                and (before is None or m.created_at < before)
+                and (after is None or m.created_at >= after)]
 
     async def soft_delete_messages_from(self, session_id: str, message_id: str) -> Message:
         await self.get_session(session_id)

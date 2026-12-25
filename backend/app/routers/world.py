@@ -1,4 +1,5 @@
-"""Agent World adapter: ``GET /api/v1/world/agents`` (docs/04-world-api-contract.md).
+"""Agent World adapter: ``GET /api/v1/world/agents`` and ``GET /api/v1/world/events``
+(docs/04-world-api-contract.md).
 
 A read-only projection of Augentia sessions into the Agent World ``AgentView``
 shape: one World Agent = one Session (Augentia has no agent instances, only
@@ -15,17 +16,25 @@ completed/step_limit inside a 10-second window, ``idle`` = everything else.
 The window is recomputed from the mark's ``created_at`` on every request, so
 it decays without a timer; ``currentTask`` is read from the newest user row,
 so an idle session keeps showing the task it last ran.
+
+Events (contract §5, v2) are cross-session messages: user rows with a
+``from_session_id`` whose sender and receiver are both World Agents. The
+cursor is opaque (``<UTC ISO>|<message id>``), ordered by (at, id); a 2-second
+lookback before the cursor is re-read so rows that land later with an older
+``created_at`` (edits) are not missed, which makes delivery at-least-once.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.adapters.registry import AdapterRegistry, get_registry
@@ -45,6 +54,14 @@ router = APIRouter(prefix="/world", tags=["world"])
 COMPLETED_WINDOW = timedelta(seconds=10)
 # currentTask is the newest user message, cut to this many characters.
 TASK_MAX_CHARS = 80
+# Events (contract §5): rows created within this window before the cursor are
+# read again (and re-delivered), which makes v1 at-least-once.
+EVENTS_LOOKBACK = timedelta(seconds=2)
+EVENTS_DEFAULT_LIMIT = 200
+EVENTS_MAX_LIMIT = 1000
+# Position part of a "since" cursor that means "before the first event" (the
+# cursor emitted for a request without `since`).
+_ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -63,6 +80,25 @@ class AgentView(BaseModel):
 
 class AgentsResponse(BaseModel):
     agents: list[AgentView]
+
+
+class WorldRef(BaseModel):
+    id: str
+    name: str
+
+
+class WorldEvent(BaseModel):
+    id: str
+    type: Literal["message.sent"] = "message.sent"
+    at: int
+    actor: WorldRef
+    target: WorldRef
+    task: Optional[str] = None
+
+
+class EventsResponse(BaseModel):
+    cursor: str
+    events: list[WorldEvent]
 
 
 # ---- timestamps --------------------------------------------------------------
@@ -327,3 +363,141 @@ async def list_world_agents(
 
     agents = [await _agent_view(db, registry, session, now) for session in sessions]
     return AgentsResponse(agents=agents)
+
+
+# ---- events (contract §5) ----------------------------------------------------
+
+def _format_cursor(ts: datetime, message_id: str) -> str:
+    """Opaque cursor: the UTC instant (full precision) and the message id."""
+    return f"{ts.astimezone(timezone.utc).isoformat()}|{message_id}"
+
+
+def _parse_cursor(value: str) -> tuple[datetime, str] | None:
+    """(instant, message id) from a cursor string, or None when malformed."""
+    raw_ts, sep, message_id = value.partition("|")
+    if not sep:
+        return None
+    ts = _parse_ts(raw_ts)
+    if ts is None:
+        return None
+    try:
+        parsed = str(uuid.UUID(message_id))
+    except (ValueError, AttributeError, TypeError):
+        return None
+    return ts, parsed
+
+
+def _event_task(content: str | None, actor_id: str) -> str | None:
+    """Message text for a WorldEvent: the from-session prefix stripped once,
+    whitespace trimmed, cut to TASK_MAX_CHARS; None when nothing is left."""
+    text = content or ""
+    text = re.sub(r"^\[from-session:" + re.escape(actor_id) + r"\]\s", "", text, count=1)
+    text = text.strip()
+    return text[:TASK_MAX_CHARS] if text else None
+
+
+def _world_event(message: Message, agents: dict[str, WorldRef]) -> WorldEvent | None:
+    """The event a cross-session message stands for, or None when the row is
+    not one (or either end is not a World Agent)."""
+    if message.role != MessageRole.USER:
+        return None
+    sender = message.from_session_id
+    if not sender or sender.startswith("plugin:"):
+        return None
+    # An edit leaves the old row behind with metadata.edited_to: only the
+    # replacement counts as the event.
+    if (message.metadata or {}).get("edited_to"):
+        return None
+    actor = agents.get(sender)
+    target = agents.get(message.session_id)
+    if actor is None or target is None:
+        return None
+    ts = _parse_ts(message.created_at)
+    if ts is None:
+        return None
+    return WorldEvent(
+        id=f"msg:{message.id}",
+        type="message.sent",
+        at=_epoch_ms(ts),
+        actor=actor,
+        target=target,
+        task=_event_task(message.content, sender),
+    )
+
+
+@router.get("/events", response_model=EventsResponse, response_model_exclude_none=True)
+async def list_world_events(
+    since: str | None = None,
+    limit: int = EVENTS_DEFAULT_LIMIT,
+    db: IAgentDatabase = Depends(get_db),
+) -> EventsResponse:
+    """Cross-session messages after `since`, computed on each request (§5)."""
+    now = datetime.now(timezone.utc)
+    limit = min(max(limit, 1), EVENTS_MAX_LIMIT)
+
+    if since is None or since == "":
+        # No cursor: start from now, replay nothing (§5.3).
+        return EventsResponse(cursor=_format_cursor(now, _ZERO_UUID), events=[])
+    if since == "0":
+        cursor_pos: tuple[int, str] | None = None  # before the first event
+        cutoff: datetime | None = None
+        since_cursor = "0"
+    else:
+        parsed = _parse_cursor(since)
+        if parsed is None:
+            raise HTTPException(status_code=400, detail="invalid cursor")
+        cursor_pos = (_epoch_ms(parsed[0]), parsed[1])
+        cutoff = parsed[0]
+        since_cursor = since
+    # Row-level filter (§5.4.2): read from 2s before the cursor.
+    read_after = cutoff - EVENTS_LOOKBACK if cutoff is not None else None
+
+    sessions = await db.list_session_summaries()
+    # fork-dispatch branches are not World Agents (contract §3).
+    sessions = [s for s in sessions if not s.join_into_session_id]
+    agents = {s.id: WorldRef(id=s.id, name=_display_name(s)) for s in sessions}
+
+    # Each candidate: ((at ms, message id), cursor, event).
+    ahead: list[tuple[tuple[int, str], str, WorldEvent]] = []
+    behind: list[tuple[tuple[int, str], str, WorldEvent]] = []
+    for session in sessions:
+        last = _parse_ts(session.last_message_at)
+        if last is None:
+            continue
+        # Session-level skip (§5.4.1): a session whose newest message is older
+        # than the lookback start (cursor - 2s) has nothing new and nothing in
+        # the lookback window, so its messages are not read at all. The 2s
+        # margin is what lets a late row (an edit keeping its old created_at,
+        # which never moves last_message_at forward) still be found.
+        if read_after is not None and last < read_after:
+            continue
+        rows = await db.get_own_messages(session.id, include_deleted=True, after=read_after)
+        for message in rows:
+            event = _world_event(message, agents)
+            if event is None:
+                continue
+            pos = (event.at, message.id)
+            cursor = _format_cursor(_parse_ts(message.created_at), message.id)
+            if cursor_pos is None or pos > cursor_pos:
+                ahead.append((pos, cursor, event))
+            elif pos != cursor_pos:
+                # Inside the lookback window and before the cursor: already
+                # delivered before, kept to re-send when nothing is new.
+                behind.append((pos, cursor, event))
+
+    ahead.sort(key=lambda item: item[0])
+    if ahead:
+        # Strictly after the cursor: a clean page, no duplicates.
+        page = ahead[:limit]
+        return EventsResponse(cursor=page[-1][1], events=[e for _, _, e in page])
+
+    # Nothing new: re-send the lookback window (events in the 2s before the
+    # cursor, the cursor's own event left out) so a row that landed later
+    # with an older created_at (an edit) is not missed. At-least-once: the
+    # client dedupes by event id; the cursor does not move.
+    behind.sort(key=lambda item: item[0])
+    if behind:
+        return EventsResponse(cursor=since_cursor,
+                              events=[e for _, _, e in behind[-limit:]])
+    return EventsResponse(cursor=since_cursor, events=[])
+

@@ -202,10 +202,12 @@ class IAgentDatabase(ABC):
     async def get_own_messages(
         self, session_id: str, *, include_deleted: bool = False,
         before: datetime | None = None,
+        after: datetime | None = None,
     ) -> List[Message]:
         """The session's own rows ordered by (created_at, id), without borrowed
         history and without checking the session is live; only rows created
-        before `before` when given. Soft-deleted rows only with include_deleted."""
+        before `before` / at or after `after` when given. Soft-deleted rows
+        only with include_deleted."""
 
     async def get_messages(
         self, session_id: str, *, include_deleted: bool = False,

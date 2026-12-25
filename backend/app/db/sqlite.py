@@ -658,6 +658,7 @@ class SqliteDatabase(IAgentDatabase):
     async def get_own_messages(
         self, session_id: str, *, include_deleted: bool = False,
         before: datetime | None = None,
+        after: datetime | None = None,
     ) -> list[Message]:
         where = "" if include_deleted else " AND deleted_at IS NULL"
         params: list[Any] = [session_id]
@@ -665,6 +666,9 @@ class SqliteDatabase(IAgentDatabase):
             # Stored as UTC ISO strings of one shape, so they compare as text.
             where += " AND created_at < ?"
             params.append(_iso(aware(before).astimezone(timezone.utc)))
+        if after is not None:
+            where += " AND created_at >= ?"
+            params.append(_iso(aware(after).astimezone(timezone.utc)))
         rows = self._rows(
             f"SELECT * FROM messages WHERE session_id = ?{where} ORDER BY created_at, id",
             params,

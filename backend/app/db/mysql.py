@@ -1017,12 +1017,16 @@ class MySqlDatabase(IAgentDatabase):
     async def get_own_messages(
         self, session_id: str, *, include_deleted: bool = False,
         before: datetime | None = None,
+        after: datetime | None = None,
     ) -> list[Message]:
         where = "" if include_deleted else " AND deleted_at IS NULL"
         params: list[Any] = [session_id]
         if before is not None:
             where += " AND created_at < %s"
             params.append(before)
+        if after is not None:
+            where += " AND created_at >= %s"
+            params.append(after)
         async with self._pool.acquire() as conn:
             async with conn.cursor(DictCursor) as cur:
                 await cur.execute(
