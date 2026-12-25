@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import locale
 import os
 import re
@@ -252,6 +253,18 @@ def _read_cwd_file(cwd_file: str) -> str | None:
     return None
 
 
+@contextlib.contextmanager
+def _ignore_dead_process():
+    """Swallow the errors a process that already exited raises when killed
+    or waited on: ProcessLookupError (uvloop's kill() on a reaped pid) and
+    the OSError family (other transports). Cleanup must not turn a finished
+    command into a failed turn."""
+    try:
+        yield
+    except (ProcessLookupError, OSError):
+        pass
+
+
 def _decode_process_output(data: bytes) -> str:
     """Decode subprocess output without corrupting non-UTF-8 Windows output.
 
@@ -462,6 +475,129 @@ class BashTool(BaseTool):
             f"Output is being written to: {path}"
         )
 
+    # How long after the main process exited to keep draining its pipe. A
+    # command with no detached children reaches EOF at once; one that left a
+    # background child holding the write end never does, and that is what
+    # the grace period bounds.
+    _PIPE_DRAIN_GRACE = 0.15
+
+    async def _collect(self, proc: asyncio.subprocess.Process, timeout: float) -> tuple[bytes, bool]:
+        """The command's stdout/stderr, and whether it ran out of time.
+
+        The output is read while the command runs (a reader task on the
+        pipe) and the wait is on the main process itself, not on
+        communicate(): with a detached grandchild (`... & disown`) still
+        holding the pipe's write end, communicate() never sees EOF and would
+        sit for the whole timeout after the shell is long gone. Here the
+        main process exiting is what ends the wait; the reader then gets a
+        short grace period to drain what is left in the pipe. If it still
+        has not reached EOF by then, a background descendant is holding the
+        pipe, so the reader is cancelled and the pipe closed, and what was
+        read so far is returned. A command with no such descendants behaves
+        exactly as before.
+
+        On timeout the process (and, on POSIX, its process group) is
+        terminated; on cancellation the same cleanup runs before the
+        CancelledError is re-raised. A process that is already gone raises
+        ProcessLookupError from kill() under uvloop; that, and any other
+        OSError from a dead process, is expected and swallowed.
+        """
+        buffer = bytearray()
+
+        async def read() -> None:
+            assert proc.stdout is not None
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    return
+                buffer.extend(chunk)
+
+        reader = asyncio.ensure_future(read())
+        try:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                await self._terminate(proc, reader)
+                return bytes(buffer), True
+            except BaseException:
+                await self._terminate(proc, reader)
+                raise
+            # The main process is gone; drain what it wrote, with a bound.
+            try:
+                await asyncio.wait_for(asyncio.shield(reader), timeout=self._PIPE_DRAIN_GRACE)
+            except asyncio.TimeoutError:
+                # Still open: a detached descendant holds the write end.
+                await self._close_pipe(proc, reader)
+            except asyncio.CancelledError:
+                await self._close_pipe(proc, reader)
+                raise
+            return bytes(buffer), False
+        finally:
+            if not reader.done():
+                reader.cancel()
+                try:
+                    await reader
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001 — cleanup path
+                    pass
+
+    async def _terminate(self, proc: asyncio.subprocess.Process,
+                         reader: "asyncio.Future | None" = None) -> None:
+        """Stop the command and wait for it, whatever its state.
+
+        Every step tolerates the process having exited on its own in the
+        meantime: kill() then raises ProcessLookupError (uvloop) or an
+        OSError, and wait() can fail the same way. The reader, if any, is
+        cancelled so nothing is left awaiting the pipe.
+        """
+        with _ignore_dead_process():
+            # The whole group when the child leads one (POSIX,
+            # start_new_session): a `a & b & wait` would otherwise leave
+            # its children running after the shell is killed.
+            if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                try:
+                    os.killpg(os.getpgid(proc.pid), 9)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+            else:
+                proc.kill()
+        with _ignore_dead_process():
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+        if reader is not None and not reader.done():
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — cleanup path
+                pass
+        await self._close_pipe(proc, None)
+
+    async def _close_pipe(self, proc: asyncio.subprocess.Process,
+                          reader: "asyncio.Future | None") -> None:
+        """Close the read end (and the pipe transport) so no descriptor or
+        reader is left hanging on a pipe a detached descendant still holds."""
+        if reader is not None and not reader.done():
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — cleanup path
+                pass
+        transport = getattr(proc, "_transport", None)
+        pipe = getattr(transport, "_pipe", None)
+        for closer in (getattr(pipe, "close", None), getattr(transport, "close", None)):
+            if closer is not None:
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 — cleanup path
+                    pass
+        stdout = proc.stdout
+        if stdout is not None:
+            try:
+                stdout.close()
+            except Exception:  # noqa: BLE001 — cleanup path
+                pass
+
     async def _run_foreground(
         self, command: str, timeout: int, max_output_length: int
     ) -> str:
@@ -479,23 +615,24 @@ class BashTool(BaseTool):
         start_cwd = self._cwd or self.working_dir
         start_cwd_gone = bool(start_cwd) and not os.path.isdir(start_cwd)
         cwd = self._effective_cwd()
+        # start_new_session (POSIX) puts the child in its own process group so
+        # a timeout can kill the whole command (a `a & b & wait` or a pipeline),
+        # not just the shell. Windows accepts and ignores the flag.
         proc, error, retried = await self._spawn(
             bash_args,
             command,
             cwd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
         )
         if proc is None:
             if cwd_file:
                 _read_cwd_file(cwd_file)  # discard result, just clean up
             return self._spawn_error(error, cwd)
 
-        try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+        stdout, timed_out = await self._collect(proc, timeout)
+        if timed_out:
             if cwd_file:
                 _read_cwd_file(cwd_file)  # discard result, just clean up
             return (
