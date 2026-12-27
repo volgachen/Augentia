@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useStore } from "./store/sessions";
 import { useAuthStore } from "./store/auth";
@@ -36,6 +36,10 @@ export default function App() {
   const onOpenSettings = useOpenSettings();
   // Bumped by the phone's top-bar button to ask LeftSessionSidebar to open.
   const [sidebarRequests, setSidebarRequests] = useState(0);
+  const openSessions = useCallback(() => setSidebarRequests((n) => n + 1), []);
+  // Handed to the pages through the outlet: on a phone console the nav bar
+  // that carries the ☰ button is hidden (below), so LiveConsole offers its own.
+  const outletContext = useMemo(() => ({ openSessions }), [openSessions]);
 
   useEffect(() => {
     setActiveSession(currentSessionId ?? null);
@@ -57,9 +61,13 @@ export default function App() {
     // 100dvh, not 100vh: on a phone the address bar collapses as you scroll,
     // and 100vh would push the composer below the visible viewport.
     <div className="h-[100dvh] overflow-hidden bg-gray-950 text-gray-100 flex flex-col">
-      {/* Top nav */}
+      {/* Top nav. A phone console hides it: that page is one conversation and
+          brings its own compact header, so the nav would only eat its height.
+          Every other page keeps it for navigation. */}
       <nav
-        className="shrink-0 border-b border-gray-800 px-3 py-2 md:px-6 md:py-3 flex flex-wrap items-center gap-x-3 gap-y-1.5 md:gap-6"
+        className={`shrink-0 border-b border-gray-800 px-3 py-2 md:px-6 md:py-3 ${
+          currentSessionId ? "hidden md:flex" : "flex"
+        } flex-wrap items-center gap-x-3 gap-y-1.5 md:gap-6`}
       >
         {/* Phone only: a 12px edge strip is a poor tap target and collides
             with the system back gesture, so the list opens from here. */}
@@ -125,7 +133,7 @@ export default function App() {
 
       {/* Page content */}
       <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
-        <Outlet />
+        <Outlet context={outletContext} />
       </main>
       {/* Overlay session switcher; collapsed by default, so it takes no width. */}
       <LeftSessionSidebar openRequest={sidebarRequests} />

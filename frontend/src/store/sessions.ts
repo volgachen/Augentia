@@ -9,6 +9,26 @@ interface PendingConfirm {
   args: unknown;
 }
 
+// A message this client sent that the backend has not turned into a row yet.
+// The console shows it as a chip under the transcript until the real USER
+// frame (tagged with its client_id) arrives; a full history reload clears
+// whatever is still unaccounted for.
+export interface PendingSend {
+  clientId: string;
+  content: string;
+  images?: ImageRef[];
+  // "sending" until the backend's receipt says what it did with it.
+  status: "sending" | "injected" | "queued";
+}
+
+// The backend's answer to a console message, delivered as a STATUS frame whose
+// data is the JSON string {"injection": {...}}.
+interface InjectionReceipt {
+  status: "injected" | "queued";
+  client_id?: string | null;
+  queued_turns?: number;
+}
+
 interface SessionEntry {
   session: Session;
   events: StreamEvent[];
@@ -21,6 +41,66 @@ interface SessionEntry {
   pendingConfirms: PendingConfirm[];
   // Whether history includes rows the user deleted (shown greyed out).
   showDeleted?: boolean;
+  // Messages sent from here that have not become rows yet (see PendingSend).
+  pendingSends: PendingSend[];
+  // User turns waiting behind the running one, as last reported by the backend
+  // (session_state, GET /sessions/{id} or a receipt). > 0 means the session is
+  // not idle whatever a single frame says.
+  queuedTurns: number;
+  // The most recent receipt, for the composer's one-line hint. Cleared when
+  // that message's row arrives.
+  sendNotice: { clientId: string; status: "injected" | "queued" } | null;
+}
+
+const IDLE_STATUSES: ReadonlySet<SessionStatus> = new Set<SessionStatus>([
+  "WAITING_USER",
+  "COMPLETED",
+]);
+
+// Write a session snapshot into an entry without letting it read as idle while
+// work is still pending. A snapshot can be taken in the instant between two
+// turns, when the stored status already says idle although the next turn is
+// about to start; queuedTurns comes from the snapshot when the endpoint
+// reports it (session_state, GET /sessions/{id}) and from what is already
+// known otherwise (the list endpoint does not report it).
+function applySnapshot(
+  entry: SessionEntry,
+  next: Session,
+  queuedTurns: number,
+): { session: Session; queuedTurns: number } {
+  const busy = queuedTurns > 0 || entry.pendingSends.length > 0;
+  return {
+    session: busy && IDLE_STATUSES.has(next.status)
+      ? { ...next, status: "RUNNING" as const }
+      : next,
+    queuedTurns,
+  };
+}
+
+// Plain status payloads ("session_changed", "compressing"…) are not JSON
+// objects, so the leading brace keeps them out of this path.
+function parseInjectionReceipt(data: unknown): InjectionReceipt | null {
+  if (typeof data !== "string" || !data.startsWith("{")) return null;
+  try {
+    const injection = (JSON.parse(data) as { injection?: InjectionReceipt }).injection;
+    if (injection && (injection.status === "injected" || injection.status === "queued")) {
+      return injection;
+    }
+  } catch {
+    // not JSON — an ordinary status payload
+  }
+  return null;
+}
+
+// Unique per message: the backend echoes it on the receipt and on the saved
+// row's USER frame, which is how a pending send is matched to its row.
+let clientSeq = 0;
+function newClientId(): string {
+  clientSeq += 1;
+  const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2);
+  return `${Date.now().toString(36)}-${clientSeq}-${rand}`;
 }
 
 // Map a persisted Message into the StreamEvent shape the console renders, so
@@ -245,7 +325,9 @@ interface Store {
     additionalPrompt?: string | null,
     additionalPromptPath?: string | null,
   ) => Promise<string>;
-  sendMessage: (sessionId: string, content: string, images?: ImageRef[]) => void;
+  // False when nothing could be sent (no live socket): the caller must then
+  // keep the text in the composer instead of clearing it.
+  sendMessage: (sessionId: string, content: string, images?: ImageRef[]) => boolean;
   cancelGeneration: (sessionId: string) => void;
   retryMessage: (sessionId: string, messageId: string, content: string) => Promise<void>;
   divergeFromMessage: (sessionId: string, messageId: string) => Promise<string>;
@@ -289,7 +371,15 @@ export const useStore = create<Store>((set, get) => {
       return {
         sessions: {
           ...s.sessions,
-          [sessionId]: { ...cur, events: messages.map(messageToEvent) },
+          // The whole transcript is replaced, so a send we were still waiting
+          // for is either in it now (the chip would double it) or will arrive
+          // as its own USER frame; either way it must not linger.
+          [sessionId]: {
+            ...cur,
+            events: messages.map(messageToEvent),
+            pendingSends: [],
+            sendNotice: null,
+          },
         },
       };
     });
@@ -300,6 +390,38 @@ export const useStore = create<Store>((set, get) => {
 
     socket.onmessage = (e) => {
       const frame = JSON.parse(e.data);
+      if (frame.type === "usage") {
+        // The turn's token footprint: not a transcript row, so it must never
+        // reach entry.events (it would render as a line of raw JSON).
+        return;
+      }
+      if (frame.type === "status") {
+        const receipt = parseInjectionReceipt(frame.data);
+        if (receipt) {
+          set((s) => {
+            const entry = s.sessions[sessionId];
+            if (!entry) return s;
+            const queuedTurns = receipt.queued_turns ?? entry.queuedTurns;
+            const clientId = receipt.client_id;
+            const pendingSends = clientId
+              ? entry.pendingSends.map((p) =>
+                  p.clientId === clientId ? { ...p, status: receipt.status } : p)
+              : entry.pendingSends;
+            return {
+              sessions: {
+                ...s.sessions,
+                [sessionId]: {
+                  ...entry,
+                  pendingSends,
+                  queuedTurns,
+                  sendNotice: clientId ? { clientId, status: receipt.status } : entry.sendNotice,
+                },
+              },
+            };
+          });
+          return;
+        }
+      }
       if (frame.type === "status" && frame.data === SESSION_CHANGED) {
         void get().refreshSession(sessionId).catch(() => {});
         return;
@@ -333,21 +455,25 @@ export const useStore = create<Store>((set, get) => {
         const entry = s.sessions[sessionId];
         if (!entry) return s;
         if (frame.type === "session_state") {
-          const nextSession = frame.data as Session;
+          const snapshot = frame.data as Session;
+          // session_state comes straight from the live runner, so its
+          // queued_turns is authoritative (unlike the list endpoint's).
+          const applied = applySnapshot(entry, snapshot, snapshot.queued_turns ?? 0);
           const becameWaiting = shouldMarkAttentionUnread(
             entry.session.status,
-            nextSession.status,
+            applied.session.status,
           );
           const isCurrent = s.activeSessionId === sessionId || isViewingSession(sessionId);
-          if (!isCurrent && becameWaiting && nextSession.status === "WAITING_USER") {
-            notifyWaitingUser(nextSession);
+          if (!isCurrent && becameWaiting && applied.session.status === "WAITING_USER") {
+            notifyWaitingUser(applied.session);
           }
           return {
             sessions: {
               ...s.sessions,
               [sessionId]: {
                 ...entry,
-                session: nextSession,
+                session: applied.session,
+                queuedTurns: applied.queuedTurns,
                 attentionUnread: isCurrent
                   ? false
                   : entry.attentionUnread || becameWaiting,
@@ -357,14 +483,31 @@ export const useStore = create<Store>((set, get) => {
         }
         const isTerminal = frame.type === "done" || frame.type === "error";
         const isUser = frame.type === "user";
+        // A USER frame tagged with a client_id is the row one of our pending
+        // sends became: the chip has done its job. The frame still goes into
+        // the transcript like any other.
+        const clientId = isUser ? (frame.client_id ?? null) : null;
+        const pendingSends = clientId
+          ? entry.pendingSends.filter((p) => p.clientId !== clientId)
+          : entry.pendingSends;
+        const sendNotice = clientId && entry.sendNotice?.clientId === clientId
+          ? null
+          : entry.sendNotice;
+        // What is still ahead of this session. A "done" only means idle when
+        // nothing follows it: a message queued behind the running turn (or one
+        // of ours not accounted for yet) means the next turn starts right
+        // after, and showing "waiting for you" for that instant would flicker.
+        const busyAhead = pendingSends.length > 0 || entry.queuedTurns > 0;
         const inferredStatus: SessionStatus | null =
           frame.type === "tool_confirm"
             ? "WAITING_CONFIRM"
             : frame.type === "done"
-              // An idle session in dispatch mode reports DISPATCHING.
-              ? entry.session.dispatch_mode
-                ? "DISPATCHING"
-                : "WAITING_USER"
+              ? busyAhead
+                ? "RUNNING"
+                // An idle session in dispatch mode reports DISPATCHING.
+                : entry.session.dispatch_mode
+                  ? "DISPATCHING"
+                  : "WAITING_USER"
               : frame.type === "error"
                 ? "ERROR"
                 : isUser || frame.type === "tool_result"
@@ -378,6 +521,12 @@ export const useStore = create<Store>((set, get) => {
           entry.session.status,
           nextSession.status,
         );
+        // A turn ended with work still ahead: hold the busy look, then ask the
+        // backend what is really pending (it may be another client's message,
+        // and an accepted injection may have been re-queued as its own turn).
+        if (frame.type === "done" && busyAhead) {
+          void get().refreshSession(sessionId).catch(() => {});
+        }
 
         // A tool_confirm frame carries {call_id,name,args}: enqueue an
         // interactive approve/deny card without adding an extra session log row.
@@ -430,6 +579,8 @@ export const useStore = create<Store>((set, get) => {
                   [...entry.events, { ...(frame as StreamEvent), at: new Date().toISOString() }]
                 : entry.events,
               pendingConfirms,
+              pendingSends,
+              sendNotice,
               attentionUnread: isCurrent
                 ? false
                 : entry.attentionUnread || becameWaiting,
@@ -472,14 +623,20 @@ export const useStore = create<Store>((set, get) => {
       set((s) => {
         const cur = s.sessions[sessionId];
         if (!cur) return s;
+        // A fresh transcript replaces everything we held, so any send we were
+        // still waiting for is in it now (or will arrive as its own frame).
+        const applied = applySnapshot(cur, session, session.queued_turns ?? 0);
         return {
           sessions: {
             ...s.sessions,
             [sessionId]: {
               ...cur,
-              session,
+              session: applied.session,
+              queuedTurns: applied.queuedTurns,
               events: messages.map(messageToEvent),
               socket,
+              pendingSends: [],
+              sendNotice: null,
             },
           },
         };
@@ -547,15 +704,22 @@ export const useStore = create<Store>((set, get) => {
             const attentionUnread = isCurrent
               ? false
               : existing.attentionUnread || becameWaiting;
+            // The list endpoint reports no queued_turns, so what we already
+            // know about pending work is all there is: never let a poll read
+            // as "idle" while a turn is still queued behind the running one.
+            const queuedTurns = existing.queuedTurns;
+            const applied = applySnapshot(existing, session, queuedTurns);
             // Unchanged session and flag: keep the entry object itself.
             if (attentionUnread === existing.attentionUnread
-                && sameSession(existing.session, session)) {
+                && queuedTurns === existing.queuedTurns
+                && sameSession(existing.session, applied.session)) {
               continue;
             }
             changed = true;
             next[session.id] = {
               ...existing,
-              session,
+              session: applied.session,
+              queuedTurns,
               attentionUnread,
             };
           } else {
@@ -567,6 +731,9 @@ export const useStore = create<Store>((set, get) => {
               tasks: [],
               attentionUnread: false,
               pendingConfirms: [],
+              pendingSends: [],
+              queuedTurns: session.queued_turns ?? 0,
+              sendNotice: null,
             };
           }
         }
@@ -619,8 +786,17 @@ export const useStore = create<Store>((set, get) => {
                 // would splice that old copy after the new history (a summary
                 // from days ago appearing under today's messages). From now
                 // until the history lands, this holds only frames the new
-                // socket delivers.
-                { ...entry, events: [], socket, attentionUnread: false }
+                // socket delivers. The same goes for sends we were waiting on:
+                // the backfill either contains them or their frame is still
+                // to come, so keeping the chips could only strand them.
+                {
+                  ...entry,
+                  events: [],
+                  socket,
+                  attentionUnread: false,
+                  pendingSends: [],
+                  sendNotice: null,
+                }
               // Placeholder until we fetch the record below; status is provisional.
               : {
                   session: {
@@ -642,6 +818,9 @@ export const useStore = create<Store>((set, get) => {
                   tasks: [],
                   attentionUnread: false,
                   pendingConfirms: [],
+                  pendingSends: [],
+                  queuedTurns: 0,
+                  sendNotice: null,
                 },
           },
         };
@@ -713,6 +892,9 @@ export const useStore = create<Store>((set, get) => {
             tasks: [],
             attentionUnread: false,
             pendingConfirms: [],
+            pendingSends: [],
+            queuedTurns: 0,
+            sendNotice: null,
           },
         },
       }));
@@ -722,10 +904,18 @@ export const useStore = create<Store>((set, get) => {
 
     sendMessage: (sessionId, content, images) => {
       const entry = get().sessions[sessionId];
-      if (!entry?.socket) return;
-      entry.socket.send(
-        JSON.stringify(images && images.length ? { content, images } : { content }),
-      );
+      // Nothing to send on: say so, so the composer keeps the text instead of
+      // clearing it and losing what was typed.
+      if (!entry?.socket || entry.socket.readyState !== WebSocket.OPEN) return false;
+      const clientId = newClientId();
+      entry.socket.send(JSON.stringify({
+        content,
+        ...(images && images.length ? { images } : {}),
+        // "auto": the running turn takes it before its next step when it can,
+        // otherwise it becomes the next turn. The backend says which.
+        mode: "auto",
+        client_id: clientId,
+      }));
       set((s) => {
         const cur = s.sessions[sessionId];
         if (!cur) return s;
@@ -735,10 +925,22 @@ export const useStore = create<Store>((set, get) => {
             [sessionId]: {
               ...cur,
               session: { ...cur.session, status: "RUNNING" },
+              // Shown as a chip until the row's USER frame arrives. Deliberately
+              // not in events: a history reload would drop or duplicate it.
+              pendingSends: [
+                ...cur.pendingSends,
+                {
+                  clientId,
+                  content,
+                  ...(images && images.length ? { images } : {}),
+                  status: "sending" as const,
+                },
+              ],
             },
           },
         };
       });
+      return true;
     },
 
     cancelGeneration: (sessionId) => {
@@ -748,17 +950,23 @@ export const useStore = create<Store>((set, get) => {
       set((s) => {
         const cur = s.sessions[sessionId];
         if (!cur) return s;
+        // Only the running turn is cancelled. Anything queued behind it (or
+        // accepted for it and not delivered yet) still runs, so the session
+        // is not idle if something is pending; the backend re-reports the
+        // rest as it goes.
+        const busyAhead = cur.pendingSends.length > 0 || cur.queuedTurns > 0;
         return {
           sessions: {
             ...s.sessions,
             [sessionId]: {
               ...cur,
-              session: { ...cur.session, status: "WAITING_USER" },
+              session: { ...cur.session, status: busyAhead ? "RUNNING" : "WAITING_USER" },
               pendingConfirms: [],
             },
           },
         };
       });
+      void get().refreshSession(sessionId).catch(() => {});
     },
 
     renameSession: async (sessionId, title) => {
@@ -838,16 +1046,21 @@ export const useStore = create<Store>((set, get) => {
       set((s) => {
         const cur = s.sessions[sessionId];
         if (!cur) return s;
+        // The transcript is replaced, so anything we were waiting for is in it
+        // now (or will come as its own frame).
+        const applied = applySnapshot(cur, session, session.queued_turns ?? 0);
         return {
           sessions: {
             ...s.sessions,
             [sessionId]: {
               ...cur,
-              session,
+              session: applied.session,
+              queuedTurns: applied.queuedTurns,
               events: history,
               socket,
-              generating: true,
               pendingConfirms: [],
+              pendingSends: [],
+              sendNotice: null,
             },
           },
         };
@@ -939,10 +1152,17 @@ export const useStore = create<Store>((set, get) => {
         set((s) => {
           const cur = s.sessions[sessionId];
           if (!cur) return s;
+          // The transcript is replaced, so a send we were waiting on is in it
+          // now; its chip would only duplicate the row.
           return {
             sessions: {
               ...s.sessions,
-              [sessionId]: { ...cur, events: messages.map(messageToEvent) },
+              [sessionId]: {
+                ...cur,
+                events: messages.map(messageToEvent),
+                pendingSends: [],
+                sendNotice: null,
+              },
             },
           };
         });
@@ -1019,8 +1239,18 @@ export const useStore = create<Store>((set, get) => {
       set((s) => {
         const entry = s.sessions[sessionId];
         if (!entry) return s;
+        // The one endpoint that reports queued_turns from the live runner, so
+        // this is where a suppressed "idle" finally converges (or not).
+        const applied = applySnapshot(entry, session, session.queued_turns ?? 0);
         return {
-          sessions: { ...s.sessions, [sessionId]: { ...entry, session } },
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...entry,
+              session: applied.session,
+              queuedTurns: applied.queuedTurns,
+            },
+          },
         };
       });
     },

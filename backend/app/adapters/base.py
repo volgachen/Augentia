@@ -39,6 +39,10 @@ class StreamEvent(BaseModel):
     # events (images attached to the turn) and TOOL_RESULT events (images the
     # tool returned). None for every other event.
     images: list[dict] | None = None
+    # On USER events for console messages sent with a client_id (POST /messages
+    # or a WS frame), and on the delivery receipt: the client's own id, so it
+    # can match the saved row to what it sent. None for every other event.
+    client_id: str | None = None
 
 
 class BaseAgentAdapter(ABC):

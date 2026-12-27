@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from app.adapters.base import StreamEvent, StreamEventType
@@ -131,6 +132,18 @@ class PostMessageRequest(BaseModel):
     # false: only add the message to the history, as context; no turn runs
     # and nothing replies (see _inject_context). turn_overrides is ignored.
     reply: bool = True
+    # How to reach a session whose turn is running right now:
+    #   "auto"   — a console message (no from_session_id) is handed to the
+    #              running turn for its next model step when it can take it
+    #              (RUNNING, not waiting for a person, not compressing);
+    #              anything else, or a turn that cannot take it, is queued
+    #              as the next turn.
+    #   "inject" — ask for the running turn; queued if it cannot take it.
+    #   "queue"  — always the next turn (the behavior before this field).
+    mode: Literal["auto", "inject", "queue"] = "auto"
+    # The client's own id for this message, echoed on the receipt and on the
+    # USER frame, so a console can match what it sent to the saved row.
+    client_id: str | None = None
 
 
 class CompressRequest(BaseModel):
@@ -536,9 +549,11 @@ async def close_sessions_before(
 
 
 @router.get("/{session_id}", response_model=Session)
-async def get_session(session_id: str, db: IAgentDatabase = Depends(get_db)):
+async def get_session(session_id: str, db: IAgentDatabase = Depends(get_db),
+                      registry: AdapterRegistry = Depends(get_registry)):
     try:
-        return await dispatching.view(db, await db.get_session(session_id))
+        return with_queued_turns(
+            registry, await dispatching.view(db, await db.get_session(session_id)))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
@@ -1862,6 +1877,21 @@ def _announce_state(registry: AdapterRegistry, session_id: str) -> None:
     announce_dispatch_state(registry, session_id)
 
 
+def with_queued_turns(registry: AdapterRegistry, session: Session) -> Session:
+    """The session as reported, with queued_turns from its live runner.
+
+    queued_turns is what lets a client tell "idle" from "the running turn
+    will be followed by another": it counts the user turns queued behind
+    the running one plus the console messages that turn accepted and will
+    deliver before its next step. 0 without a live runner.
+    """
+    try:
+        runner = registry.get(session.id)
+    except KeyError:
+        return session.model_copy(update={"queued_turns": 0})
+    return session.model_copy(update={"queued_turns": runner.queued_turns})
+
+
 _BORROWED_READ_ONLY = (
     "this message belongs to the session this branch was made from; "
     "a branch cannot delete, rewrite or compress the history it borrows"
@@ -2120,11 +2150,44 @@ async def post_message(
     runner = await get_or_rehydrate(session, db, registry)
     if runner is None:
         raise HTTPException(status_code=409, detail="session has no live adapter")
-    logger.info("HTTP submit session=%s len=%d images=%d from=%s overrides=%s",
-                session_id, len(body.content), len(images), body.from_session_id, overrides or None)
-    await runner.submit(body.content, from_session_id=body.from_session_id, images=images,
-                        turn_overrides=overrides)
-    return {"status": "queued"}
+    logger.info("HTTP submit session=%s len=%d images=%d from=%s overrides=%s mode=%s",
+                session_id, len(body.content), len(images), body.from_session_id, overrides or None,
+                body.mode)
+    return await _deliver_message(
+        runner, body.content, images=images, from_session_id=body.from_session_id,
+        turn_overrides=overrides, mode=body.mode, client_id=body.client_id)
+
+
+async def _deliver_message(
+    runner,
+    content: str,
+    *,
+    images: list[dict] | None,
+    from_session_id: str | None,
+    turn_overrides: dict | None,
+    mode: str,
+    client_id: str | None = None,
+) -> dict:
+    """Hand one user message to a session's runner: to its running turn (an
+    injection) when allowed and possible, else as its next turn (queued).
+
+    A message from another session (from_session_id set) is never injected:
+    a session steering another one cannot see what its turn is doing, and
+    its messages wait their turn like before. mode="queue" forces that too.
+    Returns the receipt: {"status": "injected"|"queued", "client_id",
+    "queued_turns"} — queued_turns counts the user turns waiting behind the
+    running one, including injections still held by it (they run first).
+    """
+    wants_injection = mode == "inject" or (mode == "auto" and from_session_id is None)
+    if wants_injection and await runner.inject(content, images=images, client_id=client_id):
+        status = "injected"
+    else:
+        await runner.submit(content, from_session_id=from_session_id, images=images,
+                            turn_overrides=turn_overrides, client_id=client_id)
+        status = "queued"
+    # Clients refetch the session on this; queued_turns is part of it.
+    runner.broadcast(StreamEvent(type=StreamEventType.STATUS, data="session_changed"))
+    return {"status": status, "client_id": client_id, "queued_turns": runner.queued_turns}
 
 
 @router.post("/{session_id}/messages/{message_id}/retry", status_code=202)
@@ -2253,6 +2316,7 @@ async def session_stream(
     runner = await get_or_rehydrate(session, db, registry)
     # Re-read after rehydrate: it may have reset a stale RUNNING/WAITING_CONFIRM.
     session = await dispatching.view(db, await db.get_session(session_id))
+    session = with_queued_turns(registry, session)
     await ws.send_text(json.dumps({"type": "session_state", "data": session.model_dump(mode="json")}))
     if runner is None:
         logger.warning("WS session=%s has no live runner (post-restart, stub)", session_id)
@@ -2281,6 +2345,11 @@ async def session_stream(
                     await runner.resolve_decision(call_id, approved, supplementary_msg)
                 continue
             content = payload.get("content", "")
+            mode = payload.get("mode", "auto")
+            if mode not in ("auto", "inject", "queue"):
+                await ws.send_text(json.dumps({"type": "error", "data": f"unknown mode: {mode}"}))
+                continue
+            client_id = payload.get("client_id")
             try:
                 images = await _turn_images(db, session, payload.get("images"))
             except AttachmentError as e:
@@ -2295,8 +2364,18 @@ async def session_stream(
             except HTTPException as e:
                 await ws.send_text(json.dumps({"type": "error", "data": e.detail}))
                 continue
-            logger.info("WS recv session=%s len=%d images=%d", session_id, len(content), len(images))
-            await runner.submit(content, images=images)
+            logger.info("WS recv session=%s len=%d images=%d mode=%s",
+                        session_id, len(content), len(images), mode)
+            receipt = await _deliver_message(
+                runner, content, images=images, from_session_id=None,
+                turn_overrides=None, mode=mode, client_id=client_id)
+            # The receipt tells the console whether the running turn took the
+            # message (it shows up as a USER frame with this client_id when
+            # saved) or whether it waits as the next turn. Without it a
+            # queued message followed by the running turn's "done" frame
+            # would read as "idle with nothing pending".
+            await ws.send_text(json.dumps({"type": "status", "data": json.dumps(
+                {"injection": receipt}, ensure_ascii=False)}))
 
     async def outbound() -> None:
         async with runner.subscribe() as events:
