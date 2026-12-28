@@ -75,6 +75,8 @@ class AgentView(BaseModel):
     currentTask: Optional[str] = None
     currentTool: Optional[str] = None
     activeSessionId: Optional[str] = None
+    # session.parent_session_id; omitted for a root session (contract §2).
+    parentSessionId: Optional[str] = None
     updatedAt: int
 
 
@@ -343,6 +345,7 @@ async def _agent_view(db: IAgentDatabase, registry: AdapterRegistry,
         currentTask=tail.last_user_text if tail is not None else None,
         currentTool=current_tool,
         activeSessionId=session.id,
+        parentSessionId=session.parent_session_id,
         updatedAt=_epoch_ms(_latest_ts(session)),
     )
 
