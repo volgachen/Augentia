@@ -916,11 +916,12 @@ class MySqlDatabase(IAgentDatabase):
                 rows = await cur.fetchall()
         return [_row_to_session(r) for r in rows]
 
-    async def list_session_summaries(self) -> list[Session]:
+    async def list_session_summaries(self, *, include_deleted: bool = False) -> list[Session]:
+        live = "" if include_deleted else " WHERE s.deleted_at IS NULL"
         async with self._pool.acquire() as conn:
             async with conn.cursor(DictCursor) as cur:
                 await cur.execute(
-                    f"{_SESSION_SUMMARY_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
+                    f"{_SESSION_SUMMARY_SELECT}{live} ORDER BY s.created_at")
                 rows = await cur.fetchall()
         return [_row_to_session(r) for r in rows]
 

@@ -147,13 +147,17 @@ class IAgentDatabase(ABC):
     async def list_sessions(self) -> List[Session]: pass
 
     @abstractmethod
-    async def list_session_summaries(self) -> List[Session]:
+    async def list_session_summaries(self, *, include_deleted: bool = False) -> List[Session]:
         """Like list_sessions, but system_prompt_snapshot is left None.
 
         For the session list API only. The prompt text is by far the largest
         part of a session row (thousands of characters, shared by most
         sessions), and no list consumer reads it; skipping the join keeps it
         out of the query, not just the response.
+
+        include_deleted: also return soft-deleted sessions (deleted_at set).
+        The World events feed needs them: a closed session's `session.closed`
+        event and its history only exist on the row that is no longer live.
 
         Never hand these to anything that builds a runner:
         ensure_system_prompt_snapshot treats a missing snapshot as "never

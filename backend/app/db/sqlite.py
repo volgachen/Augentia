@@ -597,8 +597,9 @@ class SqliteDatabase(IAgentDatabase):
         rows = self._rows(f"{_SESSION_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
         return [_session(r) for r in rows]
 
-    async def list_session_summaries(self) -> list[Session]:
-        rows = self._rows(f"{_SESSION_SUMMARY_SELECT} WHERE s.deleted_at IS NULL ORDER BY s.created_at")
+    async def list_session_summaries(self, *, include_deleted: bool = False) -> list[Session]:
+        live = "" if include_deleted else " WHERE s.deleted_at IS NULL"
+        rows = self._rows(f"{_SESSION_SUMMARY_SELECT}{live} ORDER BY s.created_at")
         return [_session(r) for r in rows]
 
     async def update_session_status(self, session_id: str, status: SessionStatus) -> Session:

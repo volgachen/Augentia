@@ -17,11 +17,16 @@ The window is recomputed from the mark's ``created_at`` on every request, so
 it decays without a timer; ``currentTask`` is read from the newest user row,
 so an idle session keeps showing the task it last ran.
 
-Events (contract §5, v2) are cross-session messages: user rows with a
-``from_session_id`` whose sender and receiver are both World Agents. The
-cursor is opaque (``<UTC ISO>|<message id>``), ordered by (at, id); a 2-second
-lookback before the cursor is re-read so rows that land later with an older
-``created_at`` (edits) are not missed, which makes delivery at-least-once.
+Events (contract §5, v2; §6, v2.1) are computed from the database on every
+request: ``message.sent`` (a cross-session user row: ``from_session_id`` set),
+``user.message`` (a human user row: ``from_session_id`` NULL, not a summary),
+``session.spawned`` (a child session: ``parent_session_id`` set) and
+``session.closed`` (a session with ``deleted_at`` set). The cursor is opaque
+(``<UTC ISO>|<event id>``), ordered by (at, id); a 2-second lookback before
+the cursor is re-read so rows that land later with an older ``created_at``
+(edits) are not missed, which makes delivery at-least-once. The ref table
+covers soft-deleted sessions too (branches aside), so a closed session keeps
+its history and its ``session.closed`` event.
 """
 
 from __future__ import annotations
@@ -66,8 +71,12 @@ EVENTS_LOOKBACK = timedelta(seconds=2)
 EVENTS_DEFAULT_LIMIT = 200
 EVENTS_MAX_LIMIT = 1000
 # Position part of a "since" cursor that means "before the first event" (the
-# cursor emitted for a request without `since`).
+# cursor emitted for a request without `since`). An event id, like every
+# cursor position (contract §6.2/§6.3).
 _ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+_ZERO_EVENT_ID = f"msg:{_ZERO_UUID}"
+# Kinds of session-scoped events, by the suffix of their event id.
+_SESSION_EVENT_KINDS = ("spawned", "closed")
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -95,11 +104,15 @@ class WorldRef(BaseModel):
     name: str
 
 
+WorldEventType = Literal["message.sent", "user.message", "session.spawned", "session.closed"]
+
+
 class WorldEvent(BaseModel):
     id: str
-    type: Literal["message.sent"] = "message.sent"
+    type: WorldEventType
     at: int
-    actor: WorldRef
+    # Absent for user.message and for a root session.closed (contract §6.1).
+    actor: Optional[WorldRef] = None
     target: WorldRef
     task: Optional[str] = None
 
@@ -382,64 +395,151 @@ async def list_world_agents(
     return AgentsResponse(agents=agents)
 
 
-# ---- events (contract §5) ----------------------------------------------------
+# ---- events (contract §5, §6) ------------------------------------------------
 
-def _format_cursor(ts: datetime, message_id: str) -> str:
-    """Opaque cursor: the UTC instant (full precision) and the message id."""
-    return f"{ts.astimezone(timezone.utc).isoformat()}|{message_id}"
+def _format_cursor(ts: datetime, position: str) -> str:
+    """Opaque cursor: the UTC instant (full precision) and the event id."""
+    return f"{ts.astimezone(timezone.utc).isoformat()}|{position}"
+
+
+def _canonical_event_id(value: str) -> str | None:
+    """The canonical event id for a cursor position, or None when malformed.
+
+    Accepts the §6.2 forms (``msg:<uuid>``, ``session:<uuid>:spawned|closed``)
+    and the v2 cursor form (a bare uuid, read as ``msg:<uuid>``; §6.3).
+    """
+    if ":" not in value:
+        # v2 cursor: the message id alone.
+        try:
+            return f"msg:{uuid.UUID(value)}"
+        except (ValueError, AttributeError, TypeError):
+            return None
+    prefix, sep, rest = value.partition(":")
+    if prefix == "msg":
+        try:
+            return f"msg:{uuid.UUID(rest)}"
+        except (ValueError, AttributeError, TypeError):
+            return None
+    if prefix == "session":
+        sid, sep2, kind = rest.rpartition(":")
+        if sep2 and kind in _SESSION_EVENT_KINDS:
+            try:
+                return f"session:{uuid.UUID(sid)}:{kind}"
+            except (ValueError, AttributeError, TypeError):
+                return None
+    return None
 
 
 def _parse_cursor(value: str) -> tuple[datetime, str] | None:
-    """(instant, message id) from a cursor string, or None when malformed."""
-    raw_ts, sep, message_id = value.partition("|")
+    """(instant, event id) from a cursor string, or None when malformed."""
+    raw_ts, sep, position = value.partition("|")
     if not sep:
         return None
     ts = _parse_ts(raw_ts)
     if ts is None:
         return None
-    try:
-        parsed = str(uuid.UUID(message_id))
-    except (ValueError, AttributeError, TypeError):
+    event_id = _canonical_event_id(position)
+    if event_id is None:
         return None
-    return ts, parsed
+    return ts, event_id
 
 
-def _event_task(content: str | None, actor_id: str) -> str | None:
-    """Message text for a WorldEvent: the from-session prefix stripped once,
-    whitespace trimmed, cut to TASK_MAX_CHARS; None when nothing is left."""
-    text = content or ""
-    text = re.sub(r"^\[from-session:" + re.escape(actor_id) + r"\]\s", "", text, count=1)
-    text = text.strip()
+def _clip_task(text: str | None) -> str | None:
+    text = (text or "").strip()
     return text[:TASK_MAX_CHARS] if text else None
 
 
-def _world_event(message: Message, agents: dict[str, WorldRef]) -> WorldEvent | None:
-    """The event a cross-session message stands for, or None when the row is
-    not one (or either end is not a World Agent)."""
+def _event_task(content: str | None, actor_id: str) -> str | None:
+    """Message text for a message.sent WorldEvent: the from-session prefix
+    stripped once, whitespace trimmed, cut to TASK_MAX_CHARS; None when
+    nothing is left."""
+    text = content or ""
+    text = re.sub(r"^\[from-session:" + re.escape(actor_id) + r"\]\s", "", text, count=1)
+    return _clip_task(text)
+
+
+def _message_event(message: Message, agents: dict[str, WorldRef]) -> WorldEvent | None:
+    """The event a user message row stands for, or None when the row is not
+    one (or its end is not a World Agent).
+
+    A row with ``from_session_id`` is a cross-session message (``message.sent``);
+    a row without one is a human message (``user.message``) unless it is a
+    summary row or was written by a plugin. An edit leaves the old row behind
+    with metadata.edited_to: only the replacement counts as the event.
+    """
     if message.role != MessageRole.USER:
         return None
-    sender = message.from_session_id
-    if not sender or sender.startswith("plugin:"):
+    metadata = message.metadata or {}
+    if metadata.get("edited_to"):
         return None
-    # An edit leaves the old row behind with metadata.edited_to: only the
-    # replacement counts as the event.
-    if (message.metadata or {}).get("edited_to"):
-        return None
-    actor = agents.get(sender)
     target = agents.get(message.session_id)
-    if actor is None or target is None:
+    if target is None:
         return None
     ts = _parse_ts(message.created_at)
     if ts is None:
         return None
+    sender = message.from_session_id
+    if sender:
+        if sender.startswith("plugin:"):
+            return None
+        actor = agents.get(sender)
+        if actor is None:
+            return None
+        return WorldEvent(
+            id=f"msg:{message.id}",
+            type="message.sent",
+            at=_epoch_ms(ts),
+            actor=actor,
+            target=target,
+            task=_event_task(message.content, sender),
+        )
+    if _is_summary_row(message) or metadata.get("plugin_label"):
+        return None
     return WorldEvent(
         id=f"msg:{message.id}",
-        type="message.sent",
+        type="user.message",
         at=_epoch_ms(ts),
-        actor=actor,
         target=target,
-        task=_event_task(message.content, sender),
+        task=_clip_task(message.content),
     )
+
+
+def _session_ref(session_id: str, agents: dict[str, WorldRef]) -> WorldRef:
+    """The ref for a parent that is not in the ref table (e.g. a branch):
+    its id, as the name."""
+    return agents.get(session_id) or WorldRef(id=session_id, name=session_id)
+
+
+def _session_events(session: Session, agents: dict[str, WorldRef]) -> list[WorldEvent]:
+    """The session-level events a session row stands for (spawned / closed).
+
+    Only non-branch sessions reach here (the caller filters branches out).
+    """
+    target = agents.get(session.id)
+    if target is None:
+        return []
+    events: list[WorldEvent] = []
+    parent = session.parent_session_id
+    actor = _session_ref(parent, agents) if parent else None
+    spawned_at = _parse_ts(session.created_at)
+    if parent and spawned_at is not None:
+        events.append(WorldEvent(
+            id=f"session:{session.id}:spawned",
+            type="session.spawned",
+            at=_epoch_ms(spawned_at),
+            actor=actor,
+            target=target,
+        ))
+    closed_at = _parse_ts(session.deleted_at)
+    if closed_at is not None:
+        events.append(WorldEvent(
+            id=f"session:{session.id}:closed",
+            type="session.closed",
+            at=_epoch_ms(closed_at),
+            actor=actor,
+            target=target,
+        ))
+    return events
 
 
 @router.get("/events", response_model=EventsResponse, response_model_exclude_none=True)
@@ -448,13 +548,13 @@ async def list_world_events(
     limit: int = EVENTS_DEFAULT_LIMIT,
     db: IAgentDatabase = Depends(get_db),
 ) -> EventsResponse:
-    """Cross-session messages after `since`, computed on each request (§5)."""
+    """World events after `since`, computed on each request (§5, §6)."""
     now = datetime.now(timezone.utc)
     limit = min(max(limit, 1), EVENTS_MAX_LIMIT)
 
     if since is None or since == "":
         # No cursor: start from now, replay nothing (§5.3).
-        return EventsResponse(cursor=_format_cursor(now, _ZERO_UUID), events=[])
+        return EventsResponse(cursor=_format_cursor(now, _ZERO_EVENT_ID), events=[])
     if since == "0":
         cursor_pos: tuple[int, str] | None = None  # before the first event
         cutoff: datetime | None = None
@@ -465,18 +565,43 @@ async def list_world_events(
             raise HTTPException(status_code=400, detail="invalid cursor")
         cursor_pos = (_epoch_ms(parsed[0]), parsed[1])
         cutoff = parsed[0]
-        since_cursor = since
+        # Echoed back in the canonical form (full event id, §6.3), also when
+        # the client sent a v2 bare-uuid cursor.
+        since_cursor = _format_cursor(parsed[0], parsed[1])
     # Row-level filter (§5.4.2): read from 2s before the cursor.
     read_after = cutoff - EVENTS_LOOKBACK if cutoff is not None else None
 
-    sessions = await db.list_session_summaries()
+    # The ref table includes soft-deleted sessions (contract §6.4): a closed
+    # session keeps its history and its session.closed event.
+    sessions = await db.list_session_summaries(include_deleted=True)
     # fork-dispatch branches are not World Agents (contract §3).
     sessions = [s for s in sessions if not s.join_into_session_id]
     agents = {s.id: WorldRef(id=s.id, name=_display_name(s)) for s in sessions}
 
-    # Each candidate: ((at ms, message id), cursor, event).
+    # Each candidate: ((at ms, event id), cursor, event).
     ahead: list[tuple[tuple[int, str], str, WorldEvent]] = []
     behind: list[tuple[tuple[int, str], str, WorldEvent]] = []
+
+    def collect(event: WorldEvent, ts: datetime) -> None:
+        pos = (event.at, event.id)
+        if cursor_pos is not None and pos <= cursor_pos:
+            # At or before the cursor: the cursor's own event is left out;
+            # an earlier one is only re-read inside the lookback window (and
+            # re-sent when nothing is new).
+            if pos == cursor_pos or read_after is None or ts < read_after:
+                return
+            behind.append((pos, _format_cursor(ts, event.id), event))
+            return
+        ahead.append((pos, _format_cursor(ts, event.id), event))
+
+    # Session-level events (spawned / closed): the sessions table is small, so
+    # it is scanned whole; last_message_at plays no part here (§6.4).
+    for session in sessions:
+        for event in _session_events(session, agents):
+            collect(event, _parse_ts(session.deleted_at if event.type == "session.closed"
+                                    else session.created_at))
+
+    # Message events: cross-session (message.sent) and human (user.message).
     for session in sessions:
         last = _parse_ts(session.last_message_at)
         if last is None:
@@ -490,17 +615,10 @@ async def list_world_events(
             continue
         rows = await db.get_own_messages(session.id, include_deleted=True, after=read_after)
         for message in rows:
-            event = _world_event(message, agents)
+            event = _message_event(message, agents)
             if event is None:
                 continue
-            pos = (event.at, message.id)
-            cursor = _format_cursor(_parse_ts(message.created_at), message.id)
-            if cursor_pos is None or pos > cursor_pos:
-                ahead.append((pos, cursor, event))
-            elif pos != cursor_pos:
-                # Inside the lookback window and before the cursor: already
-                # delivered before, kept to re-send when nothing is new.
-                behind.append((pos, cursor, event))
+            collect(event, _parse_ts(message.created_at))
 
     ahead.sort(key=lambda item: item[0])
     if ahead:

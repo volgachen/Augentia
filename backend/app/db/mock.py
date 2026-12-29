@@ -232,10 +232,11 @@ class MockMemoryDatabase(IAgentDatabase):
     async def list_sessions(self) -> List[Session]:
         return [s for s in self._sessions.values() if s.deleted_at is None]
 
-    async def list_session_summaries(self) -> List[Session]:
+    async def list_session_summaries(self, *, include_deleted: bool = False) -> List[Session]:
         # Copies: the stored objects are what get_session hands out.
-        return [s.model_copy(update={"system_prompt_snapshot": None})
-                for s in await self.list_sessions()]
+        sessions = (list(self._sessions.values()) if include_deleted
+                    else await self.list_sessions())
+        return [s.model_copy(update={"system_prompt_snapshot": None}) for s in sessions]
 
     async def update_session_status(self, session_id: str, status: SessionStatus) -> Session:
         session = await self.get_session(session_id)
