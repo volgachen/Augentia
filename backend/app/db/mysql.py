@@ -1018,6 +1018,7 @@ class MySqlDatabase(IAgentDatabase):
         self, session_id: str, *, include_deleted: bool = False,
         before: datetime | None = None,
         after: datetime | None = None,
+        tail: int | None = None,
     ) -> list[Message]:
         where = "" if include_deleted else " AND deleted_at IS NULL"
         params: list[Any] = [session_id]
@@ -1027,14 +1028,21 @@ class MySqlDatabase(IAgentDatabase):
         if after is not None:
             where += " AND created_at >= %s"
             params.append(after)
+        if tail is not None:
+            # The last `tail` rows of the filtered set, returned oldest first.
+            sql = f"""SELECT * FROM (
+                       SELECT * FROM messages
+                       WHERE session_id = %s{where}
+                       ORDER BY created_at DESC, id DESC LIMIT %s
+                     ) t ORDER BY created_at, id"""
+            params.append(max(tail, 0))
+        else:
+            sql = f"""SELECT * FROM messages
+                       WHERE session_id = %s{where}
+                       ORDER BY created_at, id"""
         async with self._pool.acquire() as conn:
             async with conn.cursor(DictCursor) as cur:
-                await cur.execute(
-                    f"""SELECT * FROM messages
-                       WHERE session_id = %s{where}
-                       ORDER BY created_at, id""",
-                    params,
-                )
+                await cur.execute(sql, params)
                 rows = await cur.fetchall()
         return [_row_to_message(r) for r in rows]
 

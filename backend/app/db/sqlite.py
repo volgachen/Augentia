@@ -659,6 +659,7 @@ class SqliteDatabase(IAgentDatabase):
         self, session_id: str, *, include_deleted: bool = False,
         before: datetime | None = None,
         after: datetime | None = None,
+        tail: int | None = None,
     ) -> list[Message]:
         where = "" if include_deleted else " AND deleted_at IS NULL"
         params: list[Any] = [session_id]
@@ -669,6 +670,14 @@ class SqliteDatabase(IAgentDatabase):
         if after is not None:
             where += " AND created_at >= ?"
             params.append(_iso(aware(after).astimezone(timezone.utc)))
+        if tail is not None:
+            # The last `tail` rows of the filtered set, returned oldest first.
+            rows = self._rows(
+                f"SELECT * FROM (SELECT * FROM messages WHERE session_id = ?{where}"
+                " ORDER BY created_at DESC, id DESC LIMIT ?) ORDER BY created_at, id",
+                params + [max(tail, 0)],
+            )
+            return [_message(r) for r in rows]
         rows = self._rows(
             f"SELECT * FROM messages WHERE session_id = ?{where} ORDER BY created_at, id",
             params,

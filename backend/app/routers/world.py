@@ -54,6 +54,12 @@ router = APIRouter(prefix="/world", tags=["world"])
 COMPLETED_WINDOW = timedelta(seconds=10)
 # currentTask is the newest user message, cut to this many characters.
 TASK_MAX_CHARS = 80
+# /world/agents only needs the end of a session's history (the newest user
+# row, the newest turn_end mark, and the newest agent row with its tool
+# rows); reading all of it costs megabytes per poll on a long session. Read
+# the last TAIL_LIMIT rows instead: a running turn's agent row and the tool
+# rows after it sit within a few rows of the end, and 50 leaves ample room.
+TAIL_LIMIT = 50
 # Events (contract §5): rows created within this window before the cursor are
 # read again (and re-delivered), which makes v1 at-least-once.
 EVENTS_LOOKBACK = timedelta(seconds=2)
@@ -211,7 +217,14 @@ class _Tail:
 
 
 def _read_tail(messages: list[Message]) -> _Tail:
-    """What the status rules and currentTask need from a session's own rows."""
+    """What the status rules and currentTask need from a session's own rows.
+
+    `messages` is the newest TAIL_LIMIT rows (or the whole history when it is
+    shorter). Everything here looks for the newest matching row: when the
+    window holds no non-summary user row / no mark row / no agent row at all,
+    that item is simply absent (None / empty), as it would be for a session
+    whose history had none.
+    """
     last_user_text: str | None = None
     for message in reversed(messages):
         if message.role == MessageRole.USER and not _is_summary_row(message):
@@ -283,8 +296,9 @@ def _needs_tail(session: Session) -> bool:
     user row, so it stays visible while the agent sits idle, and the completed
     window is decided from the turn_end mark's created_at. A session with no
     messages at all has neither, so it is answered from the row alone.
-    ERROR / DISPATCHING answer from the row alone: get_own_messages has no
-    limit, so statuses that need no tail stay cheap.
+    ERROR / DISPATCHING answer from the row alone, so statuses that need no
+    tail stay cheap. When the messages are read, only the last TAIL_LIMIT
+    rows are (get_own_messages(tail=...)), not the whole history.
     """
     if session.status in (SessionStatus.RUNNING, SessionStatus.COMPRESSING,
                           SessionStatus.WAITING_CONFIRM):
@@ -328,7 +342,7 @@ async def _agent_view(db: IAgentDatabase, registry: AdapterRegistry,
 
     tail: _Tail | None = None
     if _needs_tail(session):
-        tail = _read_tail(await db.get_own_messages(session.id))
+        tail = _read_tail(await db.get_own_messages(session.id, tail=TAIL_LIMIT))
 
     world_status = _world_status(session, runner, tail, now)
 
