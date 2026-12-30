@@ -511,6 +511,9 @@ class CAgentAdapter(BaseAgentAdapter):
             step_reminder=self._config.get("step_reminder"),
             tool_limit_at=self._config.get("tool_limit_at"),
             tool_limit_message=self._config.get("tool_limit_message"),
+            # Tools that keep running at tool_limit_at (validated on save; a
+            # list in config, None / missing = none).
+            tool_limit_exempt_tools=self._config.get("tool_limit_exempt_tools"),
             # Always set: with None CAgent would summarize through the hooked
             # agent model. (Same callable as before hooks existed otherwise.)
             compression_model=self._compression_model,
