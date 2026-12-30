@@ -10,6 +10,7 @@ from app.plugins import session_settings
 from app.plugins.host import get_plugin_host
 from app.adapters.tools.permissions import validate_tool_permissions_config
 from app.adapters.model_params import resolve_model_params, validate_api_format
+from app.core.session_config_validation import validate_tool_limit_exempt_tools
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 
@@ -92,6 +93,11 @@ def _validate_config(config: dict, old_plugins: dict | None = None) -> None:
         resolve_model_params(config)
         # Summarizer wire format; unset follows the session's format.
         validate_api_format(config.get("compression_api_format"), "config.compression_api_format")
+        # Tools that keep running once tool_limit_at is reached (a list of
+        # names; a bare string would be read as a substring test by CAgent).
+        # Same check as the session config, so an invalid agent template is
+        # refused here rather than failing every session built from it.
+        validate_tool_limit_exempt_tools(config.get("tool_limit_exempt_tools"))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -325,6 +325,7 @@ def make_agent_class(
     step_reminder: str | None = None,
     tool_limit_at: int | None = None,
     tool_limit_message: str | None = None,
+    tool_limit_exempt_tools: list | tuple | None = None,
     borrowed_ids=None,
 ) -> type[BaseAgent]:
     """Build the per-session BaseAgent subclass bound to one adapter instance.
@@ -353,6 +354,14 @@ def make_agent_class(
         raise ValueError("tool_limit_at must be a positive integer or None")
     if tool_limit_message is not None and (not isinstance(tool_limit_message, str) or not tool_limit_message.strip()):
         raise ValueError("tool_limit_message must be a non-empty string or None")
+    # None / missing: no tool is exempt. A list becomes a tuple (immutable
+    # like the other class attributes); anything else is checked by CAgent's
+    # own resolver below, so a bare string or an empty name fails at start
+    # (here) rather than on the step the limit is first reached.
+    if tool_limit_exempt_tools is None:
+        tool_limit_exempt_tools = ()
+    elif isinstance(tool_limit_exempt_tools, list):
+        tool_limit_exempt_tools = tuple(tool_limit_exempt_tools)
 
     class SessionAgent(BaseAgent):
         NAME = name
@@ -408,6 +417,10 @@ def make_agent_class(
         # the limit message, so the model can only wrap up (CAgent TOOL_LIMIT_AT).
         TOOL_LIMIT_AT = tool_limit_at
         TOOL_LIMIT_MESSAGE = tool_limit_message or BaseAgent.TOOL_LIMIT_MESSAGE
+        # ... except calls to these tools, which still run through approval
+        # and execution (CAgent TOOL_LIMIT_EXEMPT_TOOLS; cagent >= 0.6.3). A
+        # tuple so the class attribute is immutable like the others.
+        TOOL_LIMIT_EXEMPT_TOOLS = tool_limit_exempt_tools
 
         @classmethod
         def get_tools(cls, ctx):
@@ -808,4 +821,7 @@ def make_agent_class(
 
     SessionAgent.__name__ = f"SessionAgent[{name}]"
     SessionAgent.__qualname__ = SessionAgent.__name__
+    # Raises ValueError for a malformed list (same message CAgent would give
+    # at run_turn), so the adapter's start() / reload_config() surfaces it.
+    SessionAgent.tool_limit_exempt_tools()
     return SessionAgent
