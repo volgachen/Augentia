@@ -1448,26 +1448,11 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
     from app.adapters.cagent_adapter import _DEFAULT_TOOL_IMAGE_LIMIT
     from app.adapters.cagent_store import AugentiaStore
     from app.adapters.tools.registry import resolve_tools
-    from app.core import session_runtime
     from app.core.session_config import ensure_session_config
 
-    # The merged config build_adapter runs on. main wraps this as
-    # merged_runtime_config; the common ancestor only has the helper.
-    merged = getattr(session_runtime, "merged_runtime_config", None)
-    if merged is not None:
-        config = merged(ensure_session_config(session.id, agent.config), agent)
-    else:
-        config = session_runtime._with_agent_keys(  # noqa: SLF001 — same keys as build_adapter
-            ensure_session_config(session.id, agent.config), agent, (
-                "max_steps", "compression_token_threshold", "compression_turn_threshold",
-                "summary_token_threshold", "summary_tiers",
-                "turn_compression_tool_call_threshold", "turn_compression_instruction",
-                "turn_compression_marker",
-                "compression_instruction", "compression_model", "compression_send_tools",
-                "compression_api_format",
-                "model_params", "compression_model_params",
-                "vision", "image_detail", "tool_image_limit", "tool_image_mode",
-                "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message"))
+    # The merged config build_adapter runs on (the same keys, so an estimate
+    # here and a live adapter agree on every runtime setting).
+    config = merged_runtime_config(ensure_session_config(session.id, agent.config), agent)
     prompt = session.system_prompt_snapshot or effective_system_prompt(
         agent, session, session.additional_prompt, session.additional_prompt_path)
     tools, _warnings = resolve_tools(agent.tool_names)

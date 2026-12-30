@@ -37,9 +37,9 @@ async def ensure_system_prompt_snapshot(
 # save cannot drop what the session inherits from its agent.
 #
 # Each key is replaced as a whole, never merged per sub-key: a session that
-# sets tool_approvals hides the agent's tool_approvals entirely (same as
-# tool_permissions and model_params). To keep one of the agent's entries,
-# the session's config has to list it too.
+# sets tool_approvals or tool_limit_exempt_tools hides the agent's list
+# entirely (same as tool_permissions and model_params). To keep one of the
+# agent's entries, the session's config has to list it too.
 RUNTIME_CONFIG_KEYS = (
     "max_steps", "compression_token_threshold", "compression_turn_threshold",
     "summary_token_threshold", "summary_tiers",
@@ -50,6 +50,7 @@ RUNTIME_CONFIG_KEYS = (
     "model_params", "compression_model_params",
     "vision", "image_detail", "tool_image_limit", "tool_image_mode",
     "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message",
+    "tool_limit_exempt_tools",
     "tool_approvals",
 )
 
