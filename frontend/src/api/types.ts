@@ -73,6 +73,34 @@ export interface AgentTemplate {
   openai_base_url: string | null;
   openai_api_format: ApiFormat;
   created_at: string;
+  // Where the template comes from: "db" (the agents table) or "file"
+  // ({AUGENTIA_HOME}/agents/<id>/agent.yaml, hot-read from disk). A file-backed
+  // template is read-only here: writes and deletes are refused with 409, so the
+  // UI must offer neither. Optional because a backend older than the file
+  // layer omits all four; treat a missing source as "db".
+  source?: AgentSource;
+  // agent.yaml (or the file the problem is in) for a file-backed template.
+  path?: string | null;
+  // "error" when the file could not be read: the object is a placeholder
+  // carrying the reason, listed so the broken template stays visible, and
+  // every single-template call refuses it with 422.
+  state?: AgentState;
+  error?: string | null;
+}
+
+// GET /agents always answers 200; a broken file comes back as a placeholder
+// with state "error" rather than being hidden.
+export type AgentSource = "db" | "file";
+export type AgentState = "loaded" | "error";
+
+/** True when a local file owns this template, so the UI must not offer to edit it. */
+export function isFileBacked(agent: AgentTemplate | null | undefined): boolean {
+  return agent?.source === "file";
+}
+
+/** True when the template could not be read from its file; it cannot start a session. */
+export function isBrokenAgent(agent: AgentTemplate | null | undefined): boolean {
+  return agent?.state === "error";
 }
 
 // Model endpoint wire format: /chat/completions or /responses.
