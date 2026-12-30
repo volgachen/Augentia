@@ -21,6 +21,7 @@ import FailedJoinsBadge from "../components/FailedJoinsBadge";
 import { AttachmentTray } from "../components/ImageAttachments";
 import { ACCEPTED_IMAGE_TYPES, useImageAttachments } from "../hooks/useImageAttachments";
 import { useContextTokens } from "../hooks/useContextTokens";
+import { useDocumentTitle } from "../hooks/useDocumentTitle";
 import ConsoleItemLine from "../components/console/ConsoleItemLine";
 import {
   buildConsoleItems,
@@ -241,6 +242,15 @@ export default function LiveConsole() {
     sidebarTab === "overview",
     `${entry?.events.length ?? 0}:${entry?.session.status ?? ""}`,
   );
+
+  // The tab shows which session this is, so several consoles in one window can
+  // be told apart. Untitled, the short id is what the sidebar and the dashboard
+  // show too, which is more use than a generic label; before the record lands
+  // there is nothing to show yet.
+  const tabTitle = entry
+    ? entry.session.title?.trim() || entry.session.id.slice(0, 8)
+    : null;
+  useDocumentTitle(tabTitle);
 
   if (!entry) {
     return (

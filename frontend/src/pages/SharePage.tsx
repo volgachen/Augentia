@@ -8,6 +8,7 @@ import { AttachmentUrlContext } from "../components/console/attachmentUrl";
 import { CompressedLoaderContext } from "../components/console/compressedLoader";
 import { MessageFocusContext, type MessageFocus } from "../components/console/messageFocus";
 import { buildConsoleItems, isToolCallView, itemMessageId } from "../components/console/items";
+import { useDocumentTitle } from "../hooks/useDocumentTitle";
 
 /** Public, read-only transcript of a session its owner shared. No login. */
 export default function SharePage() {
@@ -108,6 +109,10 @@ export default function SharePage() {
   const shared = data?.scope === sessionId ? data.value : null;
   const err = error?.scope === sessionId ? error.text : null;
   const running = shared?.session.status === "RUNNING" || shared?.session.status === "COMPRESSING";
+
+  // Same tab title as the console: the bare session name, or the default while
+  // the transcript is still loading.
+  useDocumentTitle(shared?.session.title?.trim() || null);
 
   // A running session keeps growing; poll while it does.
   useEffect(() => {
