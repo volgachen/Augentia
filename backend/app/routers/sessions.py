@@ -19,7 +19,7 @@ from app.plugins.events import PluginEvent
 from app.plugins.host import PluginHost, SessionPluginInfo, get_plugin_host
 from app.core.session_share import read_share, write_share
 from app.core.session_prompt import effective_system_prompt, replace_runtime_working_dir
-from app.core.session_runtime import build_runner, get_or_rehydrate
+from app.core.session_runtime import build_runner, get_or_rehydrate, merged_runtime_config
 from app.core.branch_join import is_branch_summary, joined_result_for, joined_turn_rows
 from app.core import dispatching
 from app.core.compressed import COMPRESSED_BY, DELETED_BY, is_completed_mark, is_summary
@@ -855,10 +855,19 @@ async def _save_session_config(
     session_id: str,
     config: dict,
     stored: dict,
+    agent: AgentTemplate,
     registry: AdapterRegistry,
     host: PluginHost,
 ) -> dict:
-    """Validate, write and hot-apply a whole session config; returns it masked."""
+    """Validate, write and hot-apply a whole session config; returns it masked.
+
+    The file on disk stays the session's own config, but a live adapter is
+    reloaded with the agent's runtime keys merged back in
+    (merged_runtime_config): the adapter's config is always the merged one,
+    so handing it the bare file would drop every key the session inherits
+    from its agent — the template's tool_limit_at or max_steps would go back
+    to the engine default on the next turn.
+    """
     try:
         check_session_config(config)
     except SessionConfigError as e:
@@ -877,7 +886,7 @@ async def _save_session_config(
     except KeyError:
         runner = None
     if runner is not None:
-        await runner.reload_config(config)
+        await runner.reload_config(merged_runtime_config(config, agent))
     await host.sync_session_services(session_id)
     return session_settings.mask_config(host, config)
 
@@ -896,7 +905,7 @@ async def update_session_config(
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     stored = ensure_session_config(session_id, agent.config)
-    return await _save_session_config(session_id, body.config, stored, registry, host)
+    return await _save_session_config(session_id, body.config, stored, agent, registry, host)
 
 
 @router.get("/{session_id}/plugins", response_model=list[SessionPluginInfo], response_model_by_alias=True)
@@ -940,7 +949,8 @@ async def update_session_plugin(
     if enabled is not None:
         entry[session_settings.ENABLED_KEY] = enabled
     plugins[plugin_id] = entry
-    saved = await _save_session_config(session_id, {**stored, "plugins": plugins}, stored, registry, host)
+    saved = await _save_session_config(
+        session_id, {**stored, "plugins": plugins}, stored, agent, registry, host)
     view = next((p for p in host.session_plugins(saved, session_id) if p.id == plugin_id), None)
     if view is None:  # pragma: no cover — the entry we just wrote makes it relevant
         raise HTTPException(status_code=500, detail="plugin vanished after save")
@@ -1311,26 +1321,11 @@ async def _estimate_context_tokens_offline(session: Session, agent: AgentTemplat
     from app.adapters.cagent_adapter import _DEFAULT_TOOL_IMAGE_LIMIT
     from app.adapters.cagent_store import AugentiaStore
     from app.adapters.tools.registry import resolve_tools
-    from app.core import session_runtime
     from app.core.session_config import ensure_session_config
 
-    # The merged config build_adapter runs on. main wraps this as
-    # merged_runtime_config; the common ancestor only has the helper.
-    merged = getattr(session_runtime, "merged_runtime_config", None)
-    if merged is not None:
-        config = merged(ensure_session_config(session.id, agent.config), agent)
-    else:
-        config = session_runtime._with_agent_keys(  # noqa: SLF001 — same keys as build_adapter
-            ensure_session_config(session.id, agent.config), agent, (
-                "max_steps", "compression_token_threshold", "compression_turn_threshold",
-                "summary_token_threshold", "summary_tiers",
-                "turn_compression_tool_call_threshold", "turn_compression_instruction",
-                "turn_compression_marker",
-                "compression_instruction", "compression_model", "compression_send_tools",
-                "compression_api_format",
-                "model_params", "compression_model_params",
-                "vision", "image_detail", "tool_image_limit", "tool_image_mode",
-                "step_reminder_at", "step_reminder", "tool_limit_at", "tool_limit_message"))
+    # The merged config build_adapter runs on (the same keys, so an estimate
+    # here and a live adapter agree on every runtime setting).
+    config = merged_runtime_config(ensure_session_config(session.id, agent.config), agent)
     prompt = session.system_prompt_snapshot or effective_system_prompt(
         agent, session, session.additional_prompt, session.additional_prompt_path)
     tools, _warnings = resolve_tools(agent.tool_names)

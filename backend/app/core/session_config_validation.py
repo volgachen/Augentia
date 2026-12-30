@@ -59,6 +59,7 @@ RUNTIME_KEYS = (
     "step_reminder",
     "tool_limit_at",
     "tool_limit_message",
+    "tool_limit_exempt_tools",
 )
 
 _NON_EMPTY_STRINGS = (
@@ -82,6 +83,25 @@ _IMAGE_MODES = ("inline", "user_message")
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_tool_limit_exempt_tools(value: Any, key: str = "config.tool_limit_exempt_tools") -> None:
+    """Raise ValueError unless value is None, or a list of non-empty strings.
+
+    None and an empty list both mean "no tool is exempt". A bare string is
+    rejected on purpose: CAgent would read `"pass" in "pass_moderation"` as
+    a substring test and exempt more than intended. Tool names are not
+    checked against the registry: a name may belong to a plugin that is not
+    loaded here (or registered later), and CAgent ignores names that match
+    no tool.
+    """
+    if value is None:
+        return
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be a list of tool names or null")
+    for index, name in enumerate(value):
+        if isinstance(name, bool) or not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{key}[{index}] must be a non-empty tool name")
 
 
 def _check_summary_tiers(tiers: Any) -> list[str]:
@@ -162,6 +182,11 @@ def check_session_config(config: Any) -> None:
         value = config.get(key)
         if value is not None and (not _is_int(value) or value < 1):
             errors.append(f"config.{key} must be a positive integer or null")
+
+    try:
+        validate_tool_limit_exempt_tools(config.get("tool_limit_exempt_tools"))
+    except ValueError as e:
+        errors.append(str(e))
 
     for key in _NULLABLE_POSITIVE_INTS:
         value = config.get(key)
