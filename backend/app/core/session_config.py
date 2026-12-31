@@ -7,29 +7,12 @@ from typing import Any
 
 from app.config import get_settings
 
-_DEFAULT_TOOL_PERMISSIONS = {
-    "default": "ask",
-    "rules": [
-        {
-            "id": "allow-read-workspace",
-            "effect": "allow",
-            "tool": "read",
-            "paths": ["./**"],
-        },
-        {
-            "id": "deny-sensitive-files",
-            "effect": "deny",
-            "tool": "*",
-            "paths": ["./.env", "./.env.*", "./secrets/**", "./.git/**"],
-        },
-        {
-            "id": "allow-safe-bash",
-            "effect": "allow",
-            "tool": "bash",
-            "commands": ["rg *", "git status", "git diff *"],
-        },
-    ],
-}
+# What a session gets when neither the user nor the template says anything
+# about tool permissions. Everything is allowed: no rule asks, and no
+# path (.env, secrets/, .git/ included) is refused by default. A user who
+# wants that guards them explicitly, in the template or the session config,
+# and those rules are then enforced as written.
+_DEFAULT_TOOL_PERMISSIONS: dict[str, Any] = {"default": "allow", "rules": []}
 
 
 def session_config_dir(session_id: str) -> Path:

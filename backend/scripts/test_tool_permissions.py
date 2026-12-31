@@ -81,6 +81,17 @@ def main() -> int:
         assert_decision("allow", "bash", {"command": "git status && git push"}, str(root), allow_all_bash_config)
         assert_decision("allow", "bash", {"command": "echo hi > out.txt"}, str(root), allow_all_bash_config)
 
+    # An unconfigured policy allows everything, sensitive paths included:
+    # the guard on .env / secrets/ is something the user writes, not a default.
+    from app.core.session_config import default_session_config
+    default_config = default_session_config(None)
+    assert_decision("allow", "read", {"file_path": ".env"}, str(root), default_config)
+    assert_decision("allow", "read", {"file_path": "secrets/token"}, str(root), default_config)
+    assert_decision("allow", "write", {"file_path": ".git/config"}, str(root), default_config)
+    assert_decision("allow", "bash", {"command": "git status && git diff"}, str(root), default_config)
+    # The default for a policy that names no default is allow as well.
+    assert_decision("allow", "read", {"file_path": ".env"}, str(root), {"tool_permissions": {"rules": []}})
+
     print("tool permission checks OK")
     return 0
 

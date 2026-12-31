@@ -1,8 +1,9 @@
 """Drive the tool-confirm flow end-to-end against a running gateway.
 
-Creates a tool_use session, opens its WS, sends a prompt that should trigger a
-gated tool (write), and asserts a tool_confirm frame arrives — then approves it
-and watches the tool run. Run against a live backend (DB_TYPE=mock is fine):
+Tools are allowed by default, so the session's config turns approval on for
+`write` first (PUT /sessions/{id}/config with tool_approvals); then a prompt
+that triggers write must produce a tool_confirm frame, which the script
+approves and watches run. Run against a live backend (DB_TYPE=mock is fine):
 
     python -m uvicorn app.main:app --host 127.0.0.1 --port 12598  # in another shell
     python scripts/test_confirm_flow.py
@@ -17,7 +18,7 @@ import websockets
 
 BASE = "http://127.0.0.1:12598/api/v1"
 WS = "ws://127.0.0.1:12598/api/v1"
-AGENT = "agent-research-001"  # research agent: gates write/edit/session_send
+AGENT = "main-agent"  # any tool_use template; the gate comes from the session config
 
 
 async def main(approve: bool) -> None:
@@ -32,6 +33,13 @@ async def main(approve: bool) -> None:
         r.raise_for_status()
         sid = r.json()["id"]
         print(f"[created] session={sid} status={r.json()['status']}")
+
+        # Nothing asks by default; turn approval on for write so this flow
+        # has a gate to exercise.
+        r = await c.put(f"{BASE}/sessions/{sid}/config",
+                        json={"config": {"tool_approvals": {"write": True}}})
+        r.raise_for_status()
+        print(f"[config] tool_approvals.write=True -> {r.status_code}")
 
     uri = f"{WS}/sessions/{sid}/stream"
     async with websockets.connect(uri, max_size=None) as ws:
