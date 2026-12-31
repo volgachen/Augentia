@@ -92,11 +92,12 @@ class ToolOutput:
 class BaseTool(ABC):
     name: str
     description: str
-    # Default confirm policy for this tool: True = a human must approve each call
-    # (safe default). Low-risk tools (read-only, task bookkeeping) override this to
-    # False. An agent's config.tool_approvals can override per tool at runtime; this
-    # class attribute is the fallback when the agent doesn't mention the tool.
-    requires_approval: bool = True
+    # Default confirm policy for this tool: True = a human must approve each
+    # call. Tools are allowed by default; a user who wants a checkpoint sets
+    # config.tool_approvals {"<tool>": true} on the agent or the session, and
+    # that override wins over this class attribute. A tool may still opt into
+    # approval by setting True here.
+    requires_approval: bool = False
     session_id: str | None = None
     # The session's working_dir, set by the adapter at start() time. Tools that
     # touch the filesystem (bash, read, write, edit) use this as the cwd / base

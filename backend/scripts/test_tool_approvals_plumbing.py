@@ -145,13 +145,16 @@ async def test_build_started() -> None:
           f"read needs no approval (got {adapter._requires_approval.get('read')!r})")
 
     # Session {"read": True} over the template: read asks again, and
-    # session_send is back to its class default (True), not the template's False.
+    # session_send is back to its class default (now False), not the
+    # template's value — the whole map is replaced, never merged per tool.
     adapter = build("s-started-override", agent, {"tool_approvals": {"read": True}})
     await start(adapter)
     check(adapter._requires_approval.get("read") is True,
           f"the session's read=True wins over the template (got {adapter._requires_approval.get('read')!r})")
-    check(adapter._requires_approval.get("session_send") is True,
-          f"session_send is back to its tool default, not the template's False "
+    check("session_send" not in adapter._approval_overrides,
+          "session_send is not carried over from the template (whole-key override)")
+    check(adapter._requires_approval.get("session_send") is False,
+          f"session_send follows its class default once the session replaces the map "
           f"(got {adapter._requires_approval.get('session_send')!r})")
 
 
@@ -252,8 +255,8 @@ def test_reload_http() -> None:
         check(r.status_code == 200, f"PUT /config with the session's tool_approvals saved ({r.status_code})")
         check(adapter._approval_overrides == {"read": True},
               f"after reload the session's tool_approvals replace the template's (got {adapter._approval_overrides!r})")
-        check(adapter._requires_approval.get("session_send") is True,
-              "session_send is back to its tool default once the session sets tool_approvals")
+        check(adapter._requires_approval.get("session_send") is False,
+              "session_send follows its class default once the session sets tool_approvals")
 
         # Dropping the key again: the template's are back (still no stale copy on disk).
         del edited["tool_approvals"]

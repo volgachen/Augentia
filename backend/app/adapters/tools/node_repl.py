@@ -52,8 +52,11 @@ class _NodeReplBase(BaseTool):
 @register_tool
 class NodeReplJsTool(_NodeReplBase):
     name = "node_repl_js"
-    # Arbitrary code execution — same risk class as bash, so gate by default.
-    requires_approval = True
+    # Arbitrary code execution, same risk class as bash — and like bash it
+    # runs without a checkpoint unless the user asks for one through
+    # config.tool_approvals {"node_repl_js": true}. Stated explicitly so the
+    # choice is visible next to the tool, not inherited from a base class.
+    requires_approval = False
     description = (
         "Execute JavaScript in a persistent Node.js REPL session (tool id "
         "'node_repl_js', a.k.a. mcp__node_repl__js). State persists across "

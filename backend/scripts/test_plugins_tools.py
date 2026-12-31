@@ -75,7 +75,8 @@ class P(Plugin):
     async def boom(self, ctx):
         raise RuntimeError("kaboom")
 
-    @tool("guarded", description="Needs approval.", parameters={"type": "object", "properties": {}})
+    @tool("guarded", description="Needs approval.", parameters={"type": "object", "properties": {}},
+          requires_approval=True)
     async def guarded(self, ctx):
         return "guarded ran"
 
