@@ -1,0 +1,6 @@
+# Built-in agent templates are read verbatim as system prompts at seed
+# time. Their text must not depend on which host checked the repository
+# out, so the YAML and prompt files are always LF, whatever core.autocrlf
+# says. (Without this a Windows checkout turns the prompt's newlines into
+# CRLF and the seeded prompt differs from the one in git.)
+backend/agents/** text eol=lf

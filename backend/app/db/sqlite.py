@@ -10,7 +10,7 @@ from typing import Any, Iterable
 
 from app.core.borrowed import aware
 from app.db.interface import IAgentDatabase, _UNSET
-from app.db.seed_agents import SEED_AGENT_ROWS
+from app.db.seed_agents import seed_agent_rows
 from app.models.domain import (
     AgentTemplate,
     AgentType,
@@ -392,7 +392,7 @@ class SqliteDatabase(IAgentDatabase):
     def _seed_agents(self) -> None:
         now = _iso(datetime.now(timezone.utc))
         from app.core.agent_files import is_file_backed
-        for agent in SEED_AGENT_ROWS:
+        for agent in seed_agent_rows():
             if self._row("SELECT 1 FROM agents WHERE id = ?", (agent["id"],)):
                 continue
             # A template the user keeps as a file is not seeded: the file

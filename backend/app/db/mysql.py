@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 import warnings
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from aiomysql import DictCursor, Pool
 
 from app.config import Settings
 from app.db.interface import IAgentDatabase, _UNSET
-from app.db.seed_agents import SEED_AGENT_ROWS
+from app.db.seed_agents import seed_agent_rows
 from app.models.domain import (
     AgentTemplate,
     AgentType,
@@ -24,6 +25,8 @@ from app.models.domain import (
     TaskStatus,
 )
 from app.plugins.events import PluginEvent, get_plugin_event_bus
+
+logger = logging.getLogger("augentia.db.mysql")
 
 _SCHEMA_SQL = [
     """\
@@ -560,13 +563,20 @@ class MySqlDatabase(IAgentDatabase):
 
     async def _seed_agents(self) -> None:
         now = datetime.now(timezone.utc)
+        from app.core.agent_files import is_file_backed
         async with self._pool.acquire() as conn:
             async with conn.cursor() as cur:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    for agent in SEED_AGENT_ROWS:
+                    for agent in seed_agent_rows():
                         await cur.execute("SELECT 1 FROM agents WHERE id = %s", (agent["id"],))
                         if await cur.fetchone():
+                            continue
+                        # Same rule as the SQLite backend: a template the
+                        # user keeps as a file is not seeded, since the file
+                        # layer would shadow the row anyway.
+                        if is_file_backed(agent["id"]):
+                            logger.info("seed: agent %s is file-backed; not seeding a row", agent["id"])
                             continue
                         prompt_id = await self._insert_prompt(cur, agent["system_prompt"], None, now)
                         await cur.execute(

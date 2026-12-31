@@ -11,7 +11,8 @@ plugin_settings.json and plugin_data/ stay as they are.
 
 --reseed also empties `agents` and writes the seed templates back
 (seed_agent_templates() + browser_agent_template()), so a reset also brings
-the templates to the current defaults.
+the templates to the current defaults (the file-backed seeds under
+backend/agents/, plus the browser template).
 
 Nothing is deleted before the plan has been printed and confirmed with
 "yes" (or the database's name); --yes / -y skips the prompt.
@@ -128,7 +129,7 @@ class SqliteBackend(Backend):
         from app.db.sqlite import SqliteDatabase
         # Reuse the real insert: the row must look exactly like what the app
         # writes (prompt version row included), not like a hand-rolled one.
-        # Note SqliteDatabase() seeds main-agent and work-assistant on
+        # Note SqliteDatabase() seeds the templates under backend/agents/ on
         # construction when the table is empty; reseed() relies on that and
         # calls this only for the browser template.
         db = SqliteDatabase(self.path)
@@ -140,9 +141,9 @@ class SqliteBackend(Backend):
     async def reseed(self) -> list[str]:
         """Write the seed templates into an empty agents table.
 
-        Constructing the database object seeds main-agent and work-assistant
-        (that is what the app does on first start); the browser template is
-        not in that list, so it is added here.
+        Constructing the database object seeds every template under
+        backend/agents/ (that is what the app does on first start); the
+        browser template is not in that list, so it is added here.
         """
         from app.db.sqlite import SqliteDatabase
         from app.db.seed_browser import browser_agent_template
@@ -218,7 +219,7 @@ class MySqlBackend(Backend):
         from app.db.mysql import MySqlDatabase
         from app.db.seed_browser import browser_agent_template
         db = MySqlDatabase(self.settings)
-        await db.connect()  # seeds main-agent and work-assistant when empty
+        await db.connect()  # seeds the backend/agents/ templates when empty
         try:
             await db.create_agent(browser_agent_template())
             return [a.id for a in await db.list_agents()]
