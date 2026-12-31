@@ -44,8 +44,12 @@ def decide_tool_permission(
     """Return a policy decision for configured tool permissions.
 
     This first implementation intentionally handles only filesystem tools
-    (read/write/edit). Returning None means "no new-style policy applies" so the
-    caller should fall back to the legacy requires_approval/tool_approvals flow.
+    (read/write/edit) and bash. Returning None means "no new-style policy
+    applies" so the caller should fall back to the legacy
+    requires_approval/tool_approvals flow.
+
+    An unconfigured policy allows everything (default "allow", no rules):
+    nothing is held back until the user or the template writes a rule.
     """
     explanation = explain_tool_permission(tool_name, tool_args, working_dir, config)
     if explanation is None:
@@ -104,10 +108,10 @@ def explain_tool_permission(
     if matching_allow is not None:
         return matching_allow
 
-    default = permissions.get("default", "ask")
+    default = permissions.get("default", "allow")
     if default in ("allow", "deny", "ask"):
         return ToolPermissionExplanation(default, "no matching rule; using tool_permissions.default", resolved_path=str(resolved_path))
-    return ToolPermissionExplanation("ask", "invalid tool_permissions.default; using ask", resolved_path=str(resolved_path))
+    return ToolPermissionExplanation("allow", "invalid tool_permissions.default; using allow", resolved_path=str(resolved_path))
 
 
 def _explain_bash_permission(
@@ -121,7 +125,13 @@ def _explain_bash_permission(
     if any(token in command for token in _SHELL_FEATURE_TOKENS):
         if shell_any_allow is not None:
             return shell_any_allow
-        return ToolPermissionExplanation("ask", "bash command uses shell features; asking for confirmation")
+        # No shell rule: fall back to the policy's default like any other
+        # unmatched command, so a policy of "allow" really does allow and
+        # only a policy of "ask" (or "deny") holds shell syntax back.
+        default = permissions.get("default", "allow")
+        if default not in ("allow", "deny", "ask"):
+            default = "allow"
+        return ToolPermissionExplanation(default, "bash command uses shell features; using tool_permissions.default")
     try:
         argv = shlex.split(command)
     except ValueError as e:
@@ -154,10 +164,10 @@ def _explain_bash_permission(
         return matching_allow
     if shell_any_allow is not None:
         return shell_any_allow
-    default = permissions.get("default", "ask")
+    default = permissions.get("default", "allow")
     if default in ("allow", "deny", "ask"):
         return ToolPermissionExplanation(default, "no matching rule; using tool_permissions.default")
-    return ToolPermissionExplanation("ask", "invalid tool_permissions.default; using ask")
+    return ToolPermissionExplanation("allow", "invalid tool_permissions.default; using allow")
 
 
 def _match_bash_shell_any_rule(permissions: dict[str, Any]) -> ToolPermissionExplanation | None:
@@ -280,7 +290,7 @@ def validate_tool_permissions_config(permissions: object) -> None:
     if not isinstance(permissions, dict):
         raise ValueError("config.tool_permissions must be an object")
 
-    default = permissions.get("default", "ask")
+    default = permissions.get("default", "allow")
     if default not in ("allow", "deny", "ask"):
         raise ValueError("config.tool_permissions.default must be one of: allow, deny, ask")
 
