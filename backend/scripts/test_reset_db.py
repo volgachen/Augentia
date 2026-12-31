@@ -12,8 +12,8 @@ Covers:
     user-modified row and its prompt version chain), plugins/,
     plugin_settings.json and plugin_data/ are kept
   - --yes --reseed: agents are rewritten from the current seed templates
-    (main-agent, work-assistant, agent-browser-chrome-001, each with
-    compression_token_threshold 600000); plugins/ is still kept
+    (main-agent, work-assistant, ops-agent, agent-browser-chrome-001, each
+    with compression_token_threshold 600000); plugins/ is still kept
   - every table the sqlite and mysql schemas define is in the reset list,
     and the MySQL statements are built in a child-before-parent order
 
@@ -38,6 +38,9 @@ from app.db.sqlite import SqliteDatabase  # noqa: E402
 
 FAILURES: list[str] = []
 BACKEND = Path(__file__).resolve().parents[1]
+# What a fresh database holds: the templates under backend/agents/ plus the
+# browser template (seeded by reset_db itself, not by the database object).
+SEED_IDS = {"main-agent", "work-assistant", "ops-agent", "agent-browser-chrome-001"}
 
 
 def check(condition: bool, label: str) -> None:
@@ -64,7 +67,7 @@ def home() -> Path:
 
 def populate() -> dict:
     """A database and home dir with something in every place reset touches."""
-    db = SqliteDatabase(os.environ["SQLITE_PATH"])  # seeds main-agent, work-assistant
+    db = SqliteDatabase(os.environ["SQLITE_PATH"])  # seeds the backend/agents/ templates
     from app.db.seed_browser import browser_agent_template
     await_(db.create_agent(browser_agent_template()))
     # A user-modified template with a second prompt version: the whole chain
@@ -149,8 +152,8 @@ def test_default_yes() -> None:
     check(code == 0, f"exit 0 (got {code})")
     check(after["sessions"] == 0 and after["messages"] == 0 and after["tasks"] == 0,
           f"sessions/messages/tasks emptied (got {after})")
-    check(set(after["agents"]) == {"main-agent", "work-assistant", "agent-browser-chrome-001"},
-          "all three agents kept")
+    check(set(after["agents"]) == SEED_IDS,
+          f"all {len(SEED_IDS)} agents kept (got {after['agents']})")
     db = SqliteDatabase(os.environ["SQLITE_PATH"])
     try:
         agent = await_(db.get_agent("main-agent"))
@@ -159,7 +162,11 @@ def test_default_yes() -> None:
         check(version.previous_id is not None, "and its earlier version is still reachable")
     finally:
         await_(db.close())
-    check(after["prompts"] == 4, f"only the session's prompt version removed (4 left, got {after['prompts']})")
+    # Each agent keeps its chain (one version, two for the customised
+    # main-agent); only the session's own version is removed.
+    expected_prompts = len(SEED_IDS) + 1
+    check(after["prompts"] == expected_prompts,
+          f"only the session's prompt version removed ({expected_prompts} left, got {after['prompts']})")
     h = home()
     check(not (h / "sessions" / info["session_id"]).exists() and not any((h / "sessions").iterdir()) if (h / "sessions").exists() else True,
           "sessions/ emptied")
@@ -178,12 +185,12 @@ def test_reseed() -> None:
         code = R.main(["--yes", "--reseed"])
     after = counts()
     check(code == 0, f"exit 0 (got {code})")
-    check(set(after["agents"]) == {"main-agent", "work-assistant", "agent-browser-chrome-001"},
-          f"exactly the three seed templates (got {after['agents']})")
+    check(set(after["agents"]) == SEED_IDS,
+          f"exactly the {len(SEED_IDS)} seed templates (got {after['agents']})")
     db = SqliteDatabase(os.environ["SQLITE_PATH"])
     try:
         agents = {a.id: a for a in await_(db.list_agents())}
-        for aid in ("main-agent", "work-assistant", "agent-browser-chrome-001"):
+        for aid in sorted(SEED_IDS):
             check(agents[aid].config.get("compression_token_threshold") == 600000,
                   f"{aid} has compression_token_threshold 600000")
         check(agents["main-agent"].system_prompt != "main agent, customised",
@@ -192,10 +199,12 @@ def test_reseed() -> None:
               "each agent starts a fresh version chain")
     finally:
         await_(db.close())
-    check(after["prompts"] == 3, f"prompt versions rebuilt, one per agent (got {after['prompts']})")
+    check(after["prompts"] == len(SEED_IDS),
+          f"prompt versions rebuilt, one per agent ({len(SEED_IDS)}, got {after['prompts']})")
     check((home() / "plugins" / "steward" / "plugin.json").exists(), "plugins/ kept through reseed")
-    check("reseeded agents: main-agent, work-assistant, agent-browser-chrome-001" in out.getvalue(),
-          "the reseeded ids are reported")
+    reported = [ln for ln in out.getvalue().splitlines() if "reseeded agents:" in ln]
+    check(len(reported) == 1 and all(a in reported[0] for a in SEED_IDS),
+          f"the reseeded ids are reported (got {reported})")
 
 
 def test_mysql_coverage_and_order() -> None:

@@ -20,6 +20,11 @@ every other template.
 AgentFileOverlay wraps an IAgentDatabase and adds exactly that: its
 get_agent / list_agents ask the files first, create_agent / update_agent /
 delete_agent refuse a file-backed id, and everything else passes through.
+
+The same loader (load_agent_dir) also reads the templates the repository
+ships under backend/agents/<id>/, which app.db.seed_agents turns into seed
+rows. Those files are only a source of seed data: they never shadow a row
+at read time, the overlay above only looks at {AUGENTIA_HOME}/agents.
 """
 from __future__ import annotations
 
@@ -83,6 +88,13 @@ def list_file_backed_ids() -> list[str]:
     root = agents_root()
     if not root.is_dir():
         return []
+    return _agent_dir_ids(root)
+
+
+def _agent_dir_ids(root: Path) -> list[str]:
+    """The template ids under an agents root: one per directory, dot-dirs skipped."""
+    if not root.is_dir():
+        return []
     return sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
@@ -99,7 +111,7 @@ def _utf8_text(path: Path) -> str:
         raise AgentFileError(path, f"prompt file is not valid UTF-8: {e}") from e
 
 
-def _prompt_path(agent_id: str, yaml_path: Path, prompt_file: Any) -> Path:
+def _prompt_path(yaml_path: Path, prompt_file: Any, base: Path) -> Path:
     if prompt_file is None:
         prompt_file = DEFAULT_PROMPT_FILE
     if not isinstance(prompt_file, str) or not prompt_file.strip():
@@ -107,7 +119,7 @@ def _prompt_path(agent_id: str, yaml_path: Path, prompt_file: Any) -> Path:
     candidate = Path(prompt_file)
     if candidate.is_absolute():
         raise AgentFileError(yaml_path, "system_prompt_file must be relative to the agent directory")
-    base = agent_dir(agent_id).resolve()
+    base = base.resolve()
     resolved = (base / candidate).resolve()
     # A name like ../../elsewhere/prompt.md must not read outside <id>/.
     if resolved != base and base not in resolved.parents:
@@ -117,8 +129,14 @@ def _prompt_path(agent_id: str, yaml_path: Path, prompt_file: Any) -> Path:
     return resolved
 
 
-def load_agent_file(agent_id: str) -> AgentTemplate:
-    """The template a file-backed id defines, read from disk right now.
+def load_agent_dir(agent_id: str, directory: Path) -> AgentTemplate:
+    """The template one agent directory defines, read from disk right now.
+
+    `directory` is the agent directory itself (where agent.yaml lives); the
+    id is passed in separately because it is not allowed inside the YAML.
+    The same loader serves both roots: {AUGENTIA_HOME}/agents/<id> (the
+    file-backed templates) and the repository's backend/agents/<id> (the
+    seed templates), so one set of rules reads both.
 
     Raises AgentFileError for anything wrong with the directory: unreadable
     or malformed YAML, a key that is not allowed, a prompt file that is
@@ -126,7 +144,7 @@ def load_agent_file(agent_id: str) -> AgentTemplate:
     would refuse too. Never falls back to the table: a file that is there
     but wrong is the user's problem to fix, not something to paper over.
     """
-    directory = agent_dir(agent_id)
+    directory = Path(directory)
     yaml_path = directory / AGENT_FILE
     if not yaml_path.is_file():
         raise AgentFileError(yaml_path, f"{AGENT_FILE} is missing")
@@ -168,7 +186,7 @@ def load_agent_file(agent_id: str) -> AgentTemplate:
     if not isinstance(config, dict):
         raise AgentFileError(yaml_path, "config must be a mapping")
 
-    prompt_path = _prompt_path(agent_id, yaml_path, raw.get("system_prompt_file"))
+    prompt_path = _prompt_path(yaml_path, raw.get("system_prompt_file"), directory)
     system_prompt = _utf8_text(prompt_path)
     if not system_prompt.strip():
         raise AgentFileError(prompt_path, "prompt file is empty")
@@ -203,6 +221,18 @@ def load_agent_file(agent_id: str) -> AgentTemplate:
         state="loaded",
         error=None,
     )
+
+
+def load_agent_file(agent_id: str) -> AgentTemplate:
+    """The template a file-backed id defines, read from disk right now.
+
+    Raises AgentFileError for anything wrong with the directory: unreadable
+    or malformed YAML, a key that is not allowed, a prompt file that is
+    missing or not text, or tool names / config / api_format that the API
+    would refuse too. Never falls back to the table: a file that is there
+    but wrong is the user's problem to fix, not something to paper over.
+    """
+    return load_agent_dir(agent_id, agent_dir(agent_id))
 
 
 def error_placeholder(agent_id: str, error: AgentFileError) -> AgentTemplate:

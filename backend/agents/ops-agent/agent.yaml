@@ -1,0 +1,18 @@
+name: Ops Agent
+description: 运维模板：仅按清单执行指定的重启与运维脚本，并记录运维日志，不改动业务代码。
+agent_type: tool_use
+model: gpt-5.5
+tool_names:
+  - bash
+  - read
+  - edit
+  - write
+  - session_send
+config:
+  compression_token_threshold: 600000
+  tool_approvals:
+    bash: false
+    read: false
+    edit: false
+    write: false
+    session_send: false
