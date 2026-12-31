@@ -18,6 +18,7 @@ from app.adapters.openai_client import close_shared_clients
 from app.plugins.host import get_plugin_host
 from app.routers import agents, attachments, auth, sessions, share, fs, plugins, tools, tasks
 from app.static_host import mount_frontend
+from app.core.agent_files import AgentFileError
 
 
 @asynccontextmanager
@@ -55,6 +56,22 @@ app = FastAPI(
     redoc_url=None if settings.auth_enabled else "/redoc",
     openapi_url=None if settings.auth_enabled else "/openapi.json",
 )
+
+
+@app.exception_handler(AgentFileError)
+async def _agent_file_error_handler(request: Request, exc: AgentFileError):
+    """A template managed by a file that cannot be used as it is: refuse the
+    request everywhere (session creation, branches, config saves, the
+    steward tools' own HTTP calls) with the file to fix, instead of a 500
+    or a silent fallback to the table. The list endpoint is the one place
+    that shows the error instead of raising (see AgentFileOverlay)."""
+    return JSONResponse(status_code=422, content={
+        "detail": {
+            "message": f"agent template {exc.path} is invalid",
+            "agent_file": exc.path,
+            "error": exc.reason,
+        }
+    })
 
 @app.middleware("http")
 async def require_authentication(request: Request, call_next):

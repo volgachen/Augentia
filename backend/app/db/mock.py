@@ -118,8 +118,11 @@ class MockMemoryDatabase(IAgentDatabase):
         branched_from_message_id: str | None = None,
         branched_cutoff_at: datetime | None = None,
         join_into_session_id: str | None = None,
+        agent: AgentTemplate | None = None,
     ) -> Session:
-        agent = await self.get_agent(agent_id)  # validate agent exists
+        # agent: the template, already read (the file layer hands in a
+        # file-backed one that has no row to look up).
+        agent = agent or await self.get_agent(agent_id)  # validate agent exists
         session = Session(
             id=session_id or str(uuid.uuid4()),
             agent_id=agent_id,

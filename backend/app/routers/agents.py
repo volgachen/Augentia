@@ -4,18 +4,21 @@ from pydantic import BaseModel, Field
 from app.db.interface import IAgentDatabase
 from app.db.deps import get_db
 from app.models.domain import AgentTemplate, AgentType
-import app.adapters.tools  # noqa: F401 — triggers tool registration
-from app.adapters.tools.registry import is_plugin_tool_name, list_available
+from app.core.agent_files import AgentFileError, is_file_backed, agent_dir, AGENT_FILE
+from app.core.agent_validation import (
+    validate_api_format_or_raise, validate_config, validate_tools,
+)
 from app.plugins import session_settings
 from app.plugins.host import get_plugin_host
-from app.adapters.tools.permissions import validate_tool_permissions_config
-from app.adapters.model_params import resolve_model_params, validate_api_format
-from app.core.session_config_validation import validate_tool_limit_exempt_tools
 
 router = APIRouter(prefix="/agents", tags=["agents"])
 
 
 class CreateAgentRequest(BaseModel):
+    # Optional fixed id (the seed templates use "main-agent"); the default
+    # is a random uuid. An id that already names a file-backed template is
+    # refused with 409, like any other write to a file-managed id.
+    id: str | None = Field(default=None, min_length=1, max_length=200)
     name: str = Field(min_length=1, max_length=200)
     description: str = ""
     agent_type: AgentType
@@ -39,67 +42,25 @@ class UpdateAgentRequest(BaseModel):
     openai_api_format: str | None = None
 
 
-def _validate_api_format(value) -> None:
-    try:
-        validate_api_format(value, "openai_api_format", nullable=False)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+def _bad_request(e: ValueError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(e))
 
 
-def _validate_tools(names: list[str]) -> None:
-    # Plugin tools ("<plugin_id>__<tool>") may be listed while their plugin is
-    # disabled or not installed; the session then starts without them.
-    available = list_available()
-    unknown = [n for n in names if n not in available and not is_plugin_tool_name(n)]
-    if unknown:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown tools: {unknown}. Available: {available}",
-        )
+def _unprocessable(e: AgentFileError) -> HTTPException:
+    return HTTPException(status_code=422, detail={
+        "message": f"agent template {e.path} is invalid",
+        "agent_file": e.path,
+        "error": e.reason,
+    })
 
 
-def _validate_config(config: dict, old_plugins: dict | None = None) -> None:
-    # Only the CAgent engine is left; the key may still be written as "cagent".
-    if config.get("engine", "cagent") != "cagent":
-        raise HTTPException(
-            status_code=400,
-            detail="config.engine: the legacy engine has been removed; omit the key or use \"cagent\"",
-        )
-    approvals = config.get("tool_approvals", {})
-    if not isinstance(approvals, dict):
-        raise HTTPException(
-            status_code=400,
-            detail="config.tool_approvals must be an object mapping tool name -> bool",
-        )
-    _validate_tools(list(approvals.keys()))
-    bad = [k for k, v in approvals.items() if not isinstance(v, bool)]
-    if bad:
-        raise HTTPException(
-            status_code=400,
-            detail=f"config.tool_approvals values must be booleans; got non-bool for: {bad}",
-        )
-    if "plugins" in config:
-        # Defaults copied into each new session of this agent; checked like a
-        # session's plugins section (unknown / not installed plugins pass).
-        try:
-            config["plugins"] = session_settings.prepare_for_write(
-                get_plugin_host(), config["plugins"], old_plugins)
-        except session_settings.SessionPluginsError as e:
-            raise HTTPException(status_code=400, detail={"message": "invalid plugin config", "errors": e.errors})
-    try:
-        validate_tool_permissions_config(config.get("tool_permissions"))
-        # model_params / compression_model_params: same check the engines run
-        # at session start, surfaced as a 400 when the agent is saved.
-        resolve_model_params(config)
-        # Summarizer wire format; unset follows the session's format.
-        validate_api_format(config.get("compression_api_format"), "config.compression_api_format")
-        # Tools that keep running once tool_limit_at is reached (a list of
-        # names; a bare string would be read as a substring test by CAgent).
-        # Same check as the session config, so an invalid agent template is
-        # refused here rather than failing every session built from it.
-        validate_tool_limit_exempt_tools(config.get("tool_limit_exempt_tools"))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+def _conflict(agent_id: str) -> HTTPException:
+    path = str(agent_dir(agent_id) / AGENT_FILE)
+    return HTTPException(status_code=409, detail={
+        "message": f"agent {agent_id!r} is managed by {path}; edit that file, "
+                   "or remove the directory to hand the template back to the database",
+        "agent_file": path,
+    })
 
 
 def _masked(agent: AgentTemplate) -> AgentTemplate:
@@ -120,10 +81,20 @@ async def create_agent(
     body: CreateAgentRequest,
     db: IAgentDatabase = Depends(get_db),
 ):
-    _validate_tools(body.tool_names)
-    _validate_config(body.config)
-    _validate_api_format(body.openai_api_format)
-    template = AgentTemplate(**body.model_dump())
+    # A chosen id that already names a file-backed template is a conflict;
+    # the default random uuid never collides with a directory.
+    if body.id is not None and is_file_backed(body.id):
+        raise _conflict(body.id)
+    try:
+        validate_tools(body.tool_names)
+        validate_config(body.config)
+        validate_api_format_or_raise(body.openai_api_format)
+    except ValueError as e:
+        raise _bad_request(e)
+    fields = body.model_dump()
+    if fields.get("id") is None:
+        del fields["id"]  # the model's default (a random uuid) applies
+    template = AgentTemplate(**fields)
     return _masked(await db.create_agent(template))
 
 
@@ -133,6 +104,8 @@ async def get_agent(agent_id: str, db: IAgentDatabase = Depends(get_db)):
         return _masked(await db.get_agent(agent_id))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except AgentFileError as e:
+        raise _unprocessable(e)
 
 
 @router.put("/{agent_id}", response_model=AgentTemplate)
@@ -141,28 +114,40 @@ async def update_agent(
     body: UpdateAgentRequest,
     db: IAgentDatabase = Depends(get_db),
 ):
+    # A directory, even with a broken file, means the file owns this id.
+    if is_file_backed(agent_id):
+        raise _conflict(agent_id)
     try:
         agent = await db.get_agent(agent_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    if body.tool_names is not None:
-        _validate_tools(body.tool_names)
-    if body.config is not None:
-        _validate_config(body.config, session_settings.plugins_section(agent.config))
-    if body.openai_api_format is not None:
-        _validate_api_format(body.openai_api_format)
+    try:
+        if body.tool_names is not None:
+            validate_tools(body.tool_names)
+        if body.config is not None:
+            validate_config(body.config, session_settings.plugins_section(agent.config))
+        if body.openai_api_format is not None:
+            validate_api_format_or_raise(body.openai_api_format)
+    except ValueError as e:
+        raise _bad_request(e)
 
     return _masked(await db.update_agent(agent_id, **body.model_dump(exclude_unset=True)))
 
 
 @router.get("/{agent_id}/system-prompt/history")
 async def get_agent_system_prompt_history(agent_id: str, db: IAgentDatabase = Depends(get_db)):
-    """Versions of this agent template's system prompt, newest first."""
+    """Versions of this agent template's system prompt, newest first.
+
+    A file-backed template has no version chain: its history is the file's
+    own (git, editor undo). The list is empty; a broken file is still 422.
+    """
     try:
         agent = await db.get_agent(agent_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except AgentFileError as e:
+        raise _unprocessable(e)
     if not agent.system_prompt_id:
         return []
     return await db.system_prompt_history(agent.system_prompt_id)
@@ -170,9 +155,13 @@ async def get_agent_system_prompt_history(agent_id: str, db: IAgentDatabase = De
 
 @router.delete("/{agent_id}", status_code=204)
 async def delete_agent(agent_id: str, db: IAgentDatabase = Depends(get_db)):
+    if is_file_backed(agent_id):
+        raise _conflict(agent_id)
     try:
         await db.get_agent(agent_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except AgentFileError as e:
+        raise _unprocessable(e)
 
     await db.delete_agent(agent_id)
