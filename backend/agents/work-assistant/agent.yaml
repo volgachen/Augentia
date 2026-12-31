@@ -1,0 +1,18 @@
+name: Work Assistant
+description: 工作助理：跟踪多个执行会话的进展，验收结果，汇报并推进工作。
+agent_type: tool_use
+model: deepseek-flash
+tool_names:
+  - session_get
+  - session_last_messages
+  - session_send
+  - read
+  - write
+  - edit
+  - bash
+  - task_create
+  - task_list
+  - task_get
+  - task_update
+config:
+  compression_token_threshold: 600000
