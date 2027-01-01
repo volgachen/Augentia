@@ -181,7 +181,9 @@ class ToolSpec:
     name: str
     description: str
     parameters: dict
-    requires_approval: bool = True
+    # Tools are allowed by default; a plugin that wants a human checkpoint
+    # for its tool passes True (or the user sets tool_approvals for it).
+    requires_approval: bool = False
     attr: str = ""
 
 
@@ -219,7 +221,7 @@ def tool(
     *,
     description: str,
     parameters: dict,
-    requires_approval: bool = True,
+    requires_approval: bool = False,
 ) -> Callable[[Callable], Callable]:
     """Expose a method as an agent tool named ``<plugin_id>__<name>``."""
     if not isinstance(name, str) or not TOOL_NAME_RE.match(name):

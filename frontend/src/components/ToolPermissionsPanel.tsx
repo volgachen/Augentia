@@ -2,28 +2,15 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import type { Session } from "../api/types";
 
+// What a session gets when nothing says otherwise, mirroring
+// app/core/session_config.py's _DEFAULT_TOOL_PERMISSIONS: everything is
+// allowed and no rule holds anything back. Shown only while a session has no
+// tool_permissions yet (or the read failed), so it must match what the backend
+// would really do — a stale "ask" here would tell the user a tool needs
+// confirming when it does not, and a stale deny would claim .env is protected.
 const DEFAULT_TOOL_PERMISSIONS = {
-  default: "ask",
-  rules: [
-    {
-      id: "allow-read-workspace",
-      effect: "allow",
-      tool: "read",
-      paths: ["./**"],
-    },
-    {
-      id: "deny-sensitive-files",
-      effect: "deny",
-      tool: "*",
-      paths: ["./.env", "./.env.*", "./secrets/**", "./.git/**"],
-    },
-    {
-      id: "allow-safe-bash",
-      effect: "allow",
-      tool: "bash",
-      commands: ["rg *", "git status", "git diff *"],
-    },
-  ],
+  default: "allow",
+  rules: [],
 };
 
 function pretty(value: unknown): string {

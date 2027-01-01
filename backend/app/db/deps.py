@@ -56,6 +56,12 @@ async def close_db() -> None:
 
 
 def get_db() -> IAgentDatabase:
+    # Every agent template read through the app goes past the file layer:
+    # a template with a directory under AUGENTIA_HOME/agents is read from
+    # its agent.yaml, the rest from the table (app.core.agent_files).
+    # Imported here, not at module top: agent_files imports the tool
+    # registry, and the task tools import get_db from this module.
+    from app.core.agent_files import AgentFileOverlay
     if _db is not None:
-        return _db
-    return _get_mock_db()
+        return AgentFileOverlay(_db)
+    return AgentFileOverlay(_get_mock_db())

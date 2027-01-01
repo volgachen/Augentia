@@ -1315,12 +1315,16 @@ class CAgentAdapter(BaseAgentAdapter):
         if permission is not None and permission.action == "deny":
             logger.info("tool %s denied by policy: %s", name, permission.reason)
             return f"denied by policy: {permission.reason}"
-        should_ask = (
-            permission.action == "ask"
-            if permission is not None
-            else self._requires_approval.get(name, True)
-        )
-        if not should_ask:
+        # Two independent reasons to ask, and either one is enough: the
+        # permission policy says "ask", or the user turned approval on for
+        # this tool (config.tool_approvals, falling back to the tool's own
+        # default). A policy "allow" only means the policy has no objection;
+        # it must not silence an explicit tool_approvals {"<tool>": true}.
+        # Without that, the default allow-everything policy would quietly
+        # cancel every approval the user asked for.
+        policy_asks = permission is not None and permission.action == "ask"
+        approval_asks = self._requires_approval.get(name, False)
+        if not (policy_asks or approval_asks):
             return None
 
         future: asyncio.Future = asyncio.get_running_loop().create_future()

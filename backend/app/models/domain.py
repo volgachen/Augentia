@@ -95,6 +95,17 @@ class AgentTemplate(BaseModel):
     # serves for the model; sessions may override it (Session.api_format).
     openai_api_format: str = "chat"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # Not stored. Where this template was read from: "db" (the agents table)
+    # or "file" ({AUGENTIA_HOME}/agents/<id>/agent.yaml, see
+    # app.core.agent_files). `path` is the agent.yaml for a file-backed one.
+    # `state` is "loaded", or "error" when the file could not be read: the
+    # object is then a placeholder carrying the reason in `error`, listed so
+    # the UI can show which template is broken; every single-template call
+    # (detail, create session) refuses it with 422 instead.
+    source: str = "db"
+    path: Optional[str] = None
+    state: str = "loaded"
+    error: Optional[str] = None
 
 
 class Session(BaseModel):

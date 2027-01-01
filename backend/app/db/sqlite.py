@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from typing import Any, Iterable
 
 from app.core.borrowed import aware
 from app.db.interface import IAgentDatabase, _UNSET
-from app.db.seed_agents import SEED_AGENT_ROWS
+from app.db.seed_agents import seed_agent_rows
 from app.models.domain import (
     AgentTemplate,
     AgentType,
@@ -23,6 +24,8 @@ from app.models.domain import (
     Task,
     TaskStatus,
 )
+
+logger = logging.getLogger("augentia.db.sqlite")
 from app.plugins.events import PluginEvent, get_plugin_event_bus
 
 
@@ -388,8 +391,15 @@ class SqliteDatabase(IAgentDatabase):
 
     def _seed_agents(self) -> None:
         now = _iso(datetime.now(timezone.utc))
-        for agent in SEED_AGENT_ROWS:
+        from app.core.agent_files import is_file_backed
+        for agent in seed_agent_rows():
             if self._row("SELECT 1 FROM agents WHERE id = ?", (agent["id"],)):
+                continue
+            # A template the user keeps as a file is not seeded: the file
+            # layer would shadow the row anyway, and a row here would come
+            # back to life if the directory were removed later.
+            if is_file_backed(agent["id"]):
+                logger.info("seed: agent %s is file-backed; not seeding a row", agent["id"])
                 continue
             with self._conn:
                 prompt_id = self._insert_prompt(agent["system_prompt"], None, now)
@@ -451,7 +461,9 @@ class SqliteDatabase(IAgentDatabase):
         self._execute("DELETE FROM agents WHERE id = ?", (agent_id,))
 
     async def create_session(self, agent_id: str, working_dir: str | None = None, **kwargs: Any) -> Session:
-        agent = await self.get_agent(agent_id)
+        # kwargs["agent"]: the template, already read (the file layer hands
+        # in a file-backed one that has no row to look up).
+        agent = kwargs.pop("agent", None) or await self.get_agent(agent_id)
         session = Session(
             id=kwargs.get("session_id") or str(uuid.uuid4()),
             agent_id=agent_id,

@@ -9,6 +9,8 @@ aiomysql
 markdownify
 jsonschema
 pillow
+# Agent templates can live as files under AUGENTIA_HOME/agents (app/core/agent_files.py).
+pyyaml>=6
 # CAgent agent-loop framework (engine="cagent"). Deploy/CI use this PyPI pin;
 # for local development, pip install -e <CAgent clone> (re-running this file
 # replaces that editable install).

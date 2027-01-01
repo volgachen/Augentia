@@ -1,0 +1,15 @@
+name: Main Agent
+description: 一个通用的智能体，配备了多种工具，能够处理各种任务。
+agent_type: tool_use
+model: gpt-5.5
+tool_names:
+  - write
+  - read
+  - edit
+  - task_create
+  - task_list
+  - task_get
+  - task_update
+  - bash
+config:
+  compression_token_threshold: 600000
